@@ -1,0 +1,202 @@
+import { useCallback, useEffect, useState } from 'react';
+import { apiRequest } from './api/client';
+import { AuthProvider, useAuth } from './auth/AuthContext';
+import { AdminGuard } from './components/auth/ProtectedRoute';
+import { ToastContainer } from './components/ui/ToastContainer';
+import { useLocalStorage } from './hooks/useLocalStorage';
+import { useToast } from './hooks/useToast';
+import { AdminLayout, type AdminSection } from './layouts/AdminLayout';
+import { PublicLayout, type PublicRoute } from './layouts/PublicLayout';
+import { AdminApiPage } from './pages/admin/AdminApiPage';
+import { AdminChatPage } from './pages/admin/AdminChatPage';
+import { AdminDashboardPage } from './pages/admin/AdminDashboardPage';
+import { AdminInfrastructurePage } from './pages/admin/AdminInfrastructurePage';
+import { AdminUsersSystemPage } from './pages/admin/AdminUsersSystemPage';
+import { AuthPage } from './pages/auth/AuthPage';
+import { AccountPage } from './pages/public/AccountPage';
+import { AgentsPage } from './pages/public/AgentsPage';
+import { PublicChatPage, type AgentItem } from './pages/public/PublicChatPage';
+
+type AppArea = 'public' | 'auth' | 'admin';
+
+function resolvePath(): { area: AppArea; publicRoute: PublicRoute } {
+  const path = window.location.pathname.toLowerCase();
+  if (path.startsWith('/admin')) return { area: 'admin', publicRoute: 'chat' };
+  if (path.startsWith('/auth') || path.startsWith('/login')) return { area: 'auth', publicRoute: 'chat' };
+  if (path.startsWith('/agents')) return { area: 'public', publicRoute: 'agents' };
+  if (path.startsWith('/account')) return { area: 'public', publicRoute: 'account' };
+  return { area: 'public', publicRoute: 'chat' };
+}
+
+function KimiCoreShell() {
+  const { session, accessToken } = useAuth();
+  const { toasts, pushToast, dismissToast } = useToast();
+
+  const initial = resolvePath();
+  const [area, setArea] = useState<AppArea>(initial.area);
+  const [publicRoute, setPublicRoute] = useState<PublicRoute>(initial.publicRoute);
+  const [adminSection, setAdminSection] = useState<AdminSection>('dashboard');
+
+  const [localAgents, setLocalAgents] = useLocalStorage<AgentItem[]>('kimi_local_agents_v1', []);
+  const [serverAgents, setServerAgents] = useState<AgentItem[]>([]);
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+
+  const navigate = useCallback((nextPath: string, nextArea: AppArea, nextPublic?: PublicRoute) => {
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    setArea(nextArea);
+    if (nextPublic) setPublicRoute(nextPublic);
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = resolvePath();
+      setArea(next.area);
+      setPublicRoute(next.publicRoute);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (!session || !accessToken) {
+      setServerAgents([]);
+      return;
+    }
+    apiRequest<{ agents: AgentItem[] }>('/api/agents', { token: accessToken })
+      .then((res) => setServerAgents(res.agents))
+      .catch(() => undefined);
+  }, [session, accessToken]);
+
+  const activeAgents = session ? serverAgents : localAgents;
+  const handleAgentsChange = (next: AgentItem[]) => {
+    if (session) setServerAgents(next);
+    else setLocalAgents(next);
+  };
+
+  if (area === 'auth') {
+    return (
+      <>
+        <AuthPage
+          onSuccess={() => navigate('/', 'public', 'chat')}
+          onContinuePreview={() => navigate('/', 'public', 'chat')}
+        />
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  if (area === 'admin') {
+    return (
+      <>
+        <AdminGuard
+          onGoPublic={() => navigate('/', 'public', 'chat')}
+          onGoAuth={() => navigate('/auth', 'auth')}
+        >
+          <AdminLayout
+            activeSection={adminSection}
+            onSelectSection={setAdminSection}
+            onBackToPublic={() => navigate('/', 'public', 'chat')}
+          >
+            {(adminSection === 'admin-chat' || adminSection === 'admin-memory') && (
+              <AdminChatPage mode={adminSection} onNotify={pushToast} />
+            )}
+
+            {(adminSection === 'dashboard' ||
+              adminSection === 'activity' ||
+              adminSection === 'statistics') && (
+              <AdminDashboardPage mode={adminSection} />
+            )}
+
+            {(adminSection === 'models' ||
+              adminSection === 'providers' ||
+              adminSection === 'inference-settings' ||
+              adminSection === 'model-routing') && (
+              <AdminInfrastructurePage mode={adminSection} onNotify={pushToast} />
+            )}
+
+            {(adminSection === 'api-overview' ||
+              adminSection === 'api-keys' ||
+              adminSection === 'projects' ||
+              adminSection === 'endpoints') && (
+              <AdminApiPage mode={adminSection} onNotify={pushToast} />
+            )}
+
+            {(adminSection === 'users' ||
+              adminSection === 'roles' ||
+              adminSection === 'accounts' ||
+              adminSection === 'usage' ||
+              adminSection === 'logs' ||
+              adminSection === 'configuration' ||
+              adminSection === 'security' ||
+              adminSection === 'system-logs') && (
+              <AdminUsersSystemPage mode={adminSection} onNotify={pushToast} />
+            )}
+          </AdminLayout>
+        </AdminGuard>
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  return (
+    <>
+      <PublicLayout
+        activeRoute={publicRoute}
+        onNavigate={(route) => {
+          const pathMap: Record<PublicRoute, string> = {
+            chat: '/',
+            agents: '/agents',
+            account: '/account',
+          };
+          navigate(pathMap[route], 'public', route);
+        }}
+        onOpenAuth={() => navigate('/auth', 'auth')}
+        onOpenAdmin={() => navigate('/admin', 'admin')}
+      >
+        {publicRoute === 'chat' && (
+          <PublicChatPage
+            selectedAgentId={selectedAgentId}
+            onSelectAgent={setSelectedAgentId}
+            agents={activeAgents}
+            onGoToAgents={() => navigate('/agents', 'public', 'agents')}
+            onOpenAuth={() => navigate('/auth', 'auth')}
+            onNotify={pushToast}
+          />
+        )}
+
+        {publicRoute === 'agents' && (
+          <AgentsPage
+            agents={activeAgents}
+            onAgentsChange={handleAgentsChange}
+            onStartChatWithAgent={(agentId) => {
+              setSelectedAgentId(agentId);
+              navigate('/', 'public', 'chat');
+            }}
+            onNotify={pushToast}
+          />
+        )}
+
+        {publicRoute === 'account' &&
+          (session ? (
+            <AccountPage onNotify={pushToast} />
+          ) : (
+            <AuthPage
+              onSuccess={() => navigate('/account', 'public', 'account')}
+              onContinuePreview={() => navigate('/', 'public', 'chat')}
+            />
+          ))}
+      </PublicLayout>
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+    </>
+  );
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <KimiCoreShell />
+    </AuthProvider>
+  );
+}

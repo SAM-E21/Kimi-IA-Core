@@ -1,0 +1,158 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-kimi-bg: #090909;
+  --color-kimi-surface: #151515;
+  --color-kimi-surface-hover: #1C1C1C;
+  --color-kimi-border: #242424;
+  --color-kimi-border-strong: #333333;
+  --color-kimi-text: #F5F5F5;
+  --color-kimi-text-muted: #A3A3A3;
+  --color-kimi-text-subtle: #737373;
+  --color-kimi-red: #E53935;
+  --color-kimi-red-hover: #C62828;
+  --color-kimi-red-muted: rgba(229, 57, 53, 0.14);
+
+  --font-display: "Manrope", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #090909;
+  --surface: #151515;
+  --border: #242424;
+  --ink: #F5F5F5;
+  --accent: #E53935;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: #090909;
+  color: #F5F5F5;
+  font-family: var(--font-sans);
+  letter-spacing: 0.005em;
+}
+
+h1, h2, h3, h4, .font-display {
+  font-family: var(--font-display);
+}
+
+code, pre, .font-mono {
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle scrollbars matching KimiTech dark graphite aesthetic */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #242424;
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #383838;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+/* Smooth reduced motion respect */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Subtle modal / panel enter animation (compositor only) */
+@keyframes kimi-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes kimi-slide-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes kimi-slide-in-right {
+  from {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes kimi-pulse-subtle {
+  0%, 100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.animate-kimi-fade {
+  animation: kimi-fade-in 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-kimi-modal {
+  animation: kimi-slide-up 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-kimi-toast {
+  animation: kimi-slide-in-right 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.typing-dot-1 {
+  animation: kimi-pulse-subtle 1.2s ease-in-out infinite 0s;
+}
+.typing-dot-2 {
+  animation: kimi-pulse-subtle 1.2s ease-in-out infinite 0.2s;
+}
+.typing-dot-3 {
+  animation: kimi-pulse-subtle 1.2s ease-in-out infinite 0.4s;
+}
+
+/* Subtle surface focus ring */
+*:focus-visible {
+  outline: 2px solid #E53935;
+  outline-offset: 2px;
+}
+
+/* Text balance utility */
+.text-balance {
+  text-wrap: balance;
+}
