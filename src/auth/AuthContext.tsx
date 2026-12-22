@@ -67,6 +67,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try {
         const publicConfig = await apiRequest<PublicConfig>('/api/config/public');
         if (!active) return;
+        if (!publicConfig || typeof publicConfig !== 'object' || !publicConfig.services) {
+          return;
+        }
         setConfig(publicConfig);
 
         if (publicConfig.supabaseUrl && publicConfig.supabaseAnonKey) {
@@ -197,8 +200,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       value={{
         loading,
         config,
-        supabaseConfigured: Boolean(config?.services.supabaseConfigured),
-        aiConfigured: Boolean(config?.services.aiProviderConfigured),
+        supabaseConfigured: Boolean(config?.services?.supabaseConfigured),
+        aiConfigured: Boolean(config?.services?.aiProviderConfigured),
         session,
         accessToken: session?.access_token ?? null,
         profile,

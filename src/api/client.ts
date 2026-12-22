@@ -48,6 +48,15 @@ export async function apiRequest<T>(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 
+  const contentType = response.headers.get('content-type') ?? '';
+  if (contentType.includes('text/html')) {
+    throw new ApiClientError(
+      'El backend API no está conectado en este dominio (se recibió HTML en lugar de JSON).',
+      response.ok ? 502 : response.status,
+      'invalid_api_response',
+    );
+  }
+
   const payload = (await response.json().catch(() => ({}))) as T & ApiErrorPayload;
 
   if (!response.ok) {
@@ -101,6 +110,15 @@ export async function streamSsePost(
       errPayload?.error?.message ?? `Error HTTP ${response.status}`,
       response.status,
       errPayload?.error?.code ?? 'stream_error',
+    );
+  }
+
+  const contentType = response.headers.get('content-type') ?? '';
+  if (contentType.includes('text/html')) {
+    throw new ApiClientError(
+      'El backend API no está conectado en este dominio (se recibió HTML en lugar del flujo SSE).',
+      502,
+      'invalid_stream_response',
     );
   }
 
