@@ -18,6 +18,19 @@ export interface UserProfile {
   response_style: 'equilibrado' | 'tecnico' | 'conciso';
 }
 
+export type UserRole = 'USER' | 'API_USER' | 'ADMIN';
+
+export interface ApiAccessSummary {
+  enabled: boolean;
+  isSuspended: boolean;
+  maxKeys: number;
+  maxProjects: number;
+  maxRateLimitPerMin: number;
+  dailyRequestLimit: number;
+  monthlyTokenLimit: number;
+  monthlyBudgetUsd: number;
+}
+
 interface AuthContextValue {
   loading: boolean;
   config: PublicConfig | null;
@@ -26,8 +39,10 @@ interface AuthContextValue {
   session: Session | null;
   accessToken: string | null;
   profile: UserProfile | null;
-  role: 'USER' | 'ADMIN' | null;
+  role: UserRole | null;
   isAdmin: boolean;
+  hasApiAccess: boolean;
+  apiAccess: ApiAccessSummary | null;
   signIn: (email: string, password: string) => Promise<{ error: string | null }>;
   signUp: (email: string, password: string, displayName: string) => Promise<{ error: string | null; message?: string }>;
   signOut: () => Promise<void>;
@@ -43,19 +58,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [supabase, setSupabase] = useState<SupabaseClient | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [role, setRole] = useState<'USER' | 'ADMIN' | null>(null);
+  const [role, setRole] = useState<UserRole | null>(null);
+  const [apiAccess, setApiAccess] = useState<ApiAccessSummary | null>(null);
 
   const loadServerProfile = useCallback(async (token: string) => {
     try {
-      const data = await apiRequest<{ profile: UserProfile; role: 'USER' | 'ADMIN' }>('/api/profile', {
+      const data = await apiRequest<{
+        profile: UserProfile;
+        role: UserRole;
+        apiAccess?: ApiAccessSummary | null;
+      }>('/api/profile', {
         token,
       });
       setProfile(data.profile);
       // El rol SIEMPRE proviene de la verificación del servidor contra PostgreSQL
-      setRole(data.role === 'ADMIN' ? 'ADMIN' : 'USER');
+      setRole(
+        data.role === 'ADMIN' ? 'ADMIN' : data.role === 'API_USER' ? 'API_USER' : 'USER',
+      );
+      setApiAccess(data.apiAccess ?? null);
     } catch {
       setProfile(null);
       setRole(null);
+      setApiAccess(null);
     }
   }, []);
 
@@ -168,6 +192,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setSession(null);
     setProfile(null);
     setRole(null);
+    setApiAccess(null);
   }, [supabase]);
 
   const resetPassword = useCallback(
@@ -207,6 +232,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         profile,
         role,
         isAdmin: role === 'ADMIN',
+        hasApiAccess: role === 'API_USER' || role === 'ADMIN',
+        apiAccess,
         signIn,
         signUp,
         signOut,

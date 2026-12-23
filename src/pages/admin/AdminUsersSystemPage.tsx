@@ -20,7 +20,7 @@ interface AdminUserRow {
   id: string;
   email: string;
   display_name: string;
-  role: 'USER' | 'ADMIN';
+  role: 'USER' | 'API_USER' | 'ADMIN';
   is_active: boolean;
   created_at: string;
   role_assigned_at?: string | null;
@@ -30,7 +30,7 @@ interface AdminAccountRow {
   id: string;
   email: string;
   display_name: string;
-  role: 'USER' | 'ADMIN';
+  role: 'USER' | 'API_USER' | 'ADMIN';
   preferred_model_id: string | null;
   response_style: string;
   is_active: boolean;
@@ -192,7 +192,7 @@ export function AdminUsersSystemPage({
     load();
   }, [load]);
 
-  const handleRoleChange = async (userId: string, nextRole: 'USER' | 'ADMIN') => {
+  const handleRoleChange = async (userId: string, nextRole: 'USER' | 'API_USER' | 'ADMIN') => {
     if (!accessToken) return;
     try {
       await apiRequest(`/api/admin/users/${userId}/role`, {
@@ -619,16 +619,23 @@ export function AdminUsersSystemPage({
   // === ROLES ===
   if (mode === 'roles') {
     const adminCount = users.filter((u) => u.role === 'ADMIN').length;
+    const apiUserCount = users.filter((u) => u.role === 'API_USER').length;
     const userCount = users.filter((u) => u.role === 'USER').length;
     return wrapper(
       'Roles',
-      'Control de privilegios basado en public.user_roles. Ningún usuario puede auto-asignarse ADMIN.',
+      'Control de privilegios verificado en servidor: ADMIN, API_USER (solo Portal API) y USER.',
       <div className="space-y-6">
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="p-5 rounded-xl bg-[#151515] border border-[#242424] space-y-1.5">
             <p className="text-xs font-mono text-[#E53935]">ADMIN ({adminCount})</p>
             <p className="text-xs text-[#A3A3A3] leading-relaxed">
-              Acceso total a infraestructura, proveedores, modelos, API Keys, proyectos, usuarios, logs y configuración.
+              Acceso total a infraestructura, proveedores, modelos, usuarios, límites, logs y chat privado admin.
+            </p>
+          </div>
+          <div className="p-5 rounded-xl bg-[#151515] border border-[#242424] space-y-1.5">
+            <p className="text-xs font-mono text-[#4ADE80]">API_USER ({apiUserCount})</p>
+            <p className="text-xs text-[#A3A3A3] leading-relaxed">
+              Solo ve el menú de APIs: crea sus proyectos y API Keys y consulta sus propios gastos bajo los límites del admin.
             </p>
           </div>
           <div className="p-5 rounded-xl bg-[#151515] border border-[#242424] space-y-1.5">
@@ -646,7 +653,7 @@ export function AdminUsersSystemPage({
                 <th className="px-4 py-3 font-medium">Correo</th>
                 <th className="px-4 py-3 font-medium">Rol actual</th>
                 <th className="px-4 py-3 font-medium">Asignado</th>
-                <th className="px-4 py-3 font-medium text-right">Acción</th>
+                <th className="px-4 py-3 font-medium text-right">Cambiar rol</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#242424]">
@@ -654,7 +661,15 @@ export function AdminUsersSystemPage({
                 <tr key={u.id} className="hover:bg-[#191919]">
                   <td className="px-4 py-3 text-[#F5F5F5]">{u.email}</td>
                   <td className="px-4 py-3 font-mono">
-                    <span className={u.role === 'ADMIN' ? 'text-[#E53935]' : 'text-[#D4D4D4]'}>
+                    <span
+                      className={
+                        u.role === 'ADMIN'
+                          ? 'text-[#E53935]'
+                          : u.role === 'API_USER'
+                            ? 'text-[#4ADE80]'
+                            : 'text-[#D4D4D4]'
+                      }
+                    >
                       {u.role}
                     </span>
                   </td>
@@ -665,13 +680,17 @@ export function AdminUsersSystemPage({
                     {u.id === profile?.id ? (
                       <span className="text-[#737373]">Tu sesión</span>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => handleRoleChange(u.id, u.role === 'ADMIN' ? 'USER' : 'ADMIN')}
-                        className="text-[#A3A3A3] hover:text-[#F5F5F5] cursor-pointer"
+                      <select
+                        value={u.role}
+                        onChange={(e) =>
+                          handleRoleChange(u.id, e.target.value as 'USER' | 'API_USER' | 'ADMIN')
+                        }
+                        className="px-2.5 py-1 text-xs font-mono rounded-md bg-[#0D0D0D] border border-[#242424] text-[#F5F5F5] cursor-pointer"
                       >
-                        Cambiar a {u.role === 'ADMIN' ? 'USER' : 'ADMIN'}
-                      </button>
+                        <option value="USER">USER</option>
+                        <option value="API_USER">API_USER</option>
+                        <option value="ADMIN">ADMIN</option>
+                      </select>
                     )}
                   </td>
                 </tr>

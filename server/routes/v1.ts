@@ -86,6 +86,20 @@ v1Router.post('/chat/completions', requireApiKey('chat:write'), async (req, res)
   }
 
   const route = await resolveModelRoute(parsed.data.model);
+  if (
+    req.apiKey!.allowedModels.length > 0 &&
+    !req.apiKey!.allowedModels.includes(route.logicalModelId) &&
+    !req.apiKey!.allowedModels.includes(route.apiId)
+  ) {
+    res.status(403).json({
+      error: {
+        code: 'model_not_allowed',
+        message: `El modelo ${route.apiId} no está habilitado para tu cuenta por el administrador.`,
+      },
+    });
+    return;
+  }
+
   if (!route.adapter.isConfigured()) {
     res.status(503).json({
       error: { code: 'provider_unavailable', message: 'El proveedor activo no está configurado.' },
@@ -191,6 +205,20 @@ v1Router.post('/agents/chat', requireApiKey('chat:write'), async (req, res) => {
   }
 
   const route = await resolveModelRoute(agent.default_model_id);
+  if (
+    req.apiKey!.allowedModels.length > 0 &&
+    !req.apiKey!.allowedModels.includes(route.logicalModelId) &&
+    !req.apiKey!.allowedModels.includes(route.apiId)
+  ) {
+    res.status(403).json({
+      error: {
+        code: 'model_not_allowed',
+        message: `El modelo ${route.apiId} no está habilitado para tu cuenta por el administrador.`,
+      },
+    });
+    return;
+  }
+
   if (!route.adapter.isConfigured()) {
     res.status(503).json({
       error: { code: 'provider_unavailable', message: 'El proveedor activo no está configurado.' },

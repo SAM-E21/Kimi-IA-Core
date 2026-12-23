@@ -1,18 +1,20 @@
 import { useCallback, useEffect, useState } from 'react';
 import { apiRequest } from './api/client';
 import { AuthProvider, useAuth } from './auth/AuthContext';
-import { AdminGuard } from './components/auth/ProtectedRoute';
+import { AdminGuard, ApiPortalGuard } from './components/auth/ProtectedRoute';
 import { ToastContainer } from './components/ui/ToastContainer';
 import { useLocalStorage } from './hooks/useLocalStorage';
 import { useToast } from './hooks/useToast';
 import { AdminLayout, type AdminSection } from './layouts/AdminLayout';
 import { PublicLayout, type PublicRoute } from './layouts/PublicLayout';
 import { AdminApiPage } from './pages/admin/AdminApiPage';
+import { AdminApiUsersPage } from './pages/admin/AdminApiUsersPage';
 import { AdminChatPage } from './pages/admin/AdminChatPage';
 import { AdminDashboardPage } from './pages/admin/AdminDashboardPage';
 import { AdminInfrastructurePage } from './pages/admin/AdminInfrastructurePage';
 import { AdminUsersSystemPage } from './pages/admin/AdminUsersSystemPage';
 import { AuthPage } from './pages/auth/AuthPage';
+import { DeveloperApiPage } from './pages/developer/DeveloperApiPage';
 import { AccountPage } from './pages/public/AccountPage';
 import { AgentsPage } from './pages/public/AgentsPage';
 import { PublicChatPage, type AgentItem } from './pages/public/PublicChatPage';
@@ -24,6 +26,9 @@ function resolvePath(): { area: AppArea; publicRoute: PublicRoute } {
   if (path.startsWith('/admin')) return { area: 'admin', publicRoute: 'chat' };
   if (path.startsWith('/auth') || path.startsWith('/login')) return { area: 'auth', publicRoute: 'chat' };
   if (path.startsWith('/agents')) return { area: 'public', publicRoute: 'agents' };
+  if (path.startsWith('/developer') || path.startsWith('/api-portal')) {
+    return { area: 'public', publicRoute: 'api' };
+  }
   if (path.startsWith('/account')) return { area: 'public', publicRoute: 'account' };
   return { area: 'public', publicRoute: 'chat' };
 }
@@ -93,6 +98,7 @@ function KimiCoreShell() {
         <AdminGuard
           onGoPublic={() => navigate('/', 'public', 'chat')}
           onGoAuth={() => navigate('/auth', 'auth')}
+          onGoApiPortal={() => navigate('/developer', 'public', 'api')}
         >
           <AdminLayout
             activeSection={adminSection}
@@ -123,6 +129,10 @@ function KimiCoreShell() {
               <AdminApiPage mode={adminSection} onNotify={pushToast} />
             )}
 
+            {adminSection === 'api-users' && (
+              <AdminApiUsersPage onNotify={pushToast} />
+            )}
+
             {(adminSection === 'users' ||
               adminSection === 'roles' ||
               adminSection === 'accounts' ||
@@ -148,6 +158,7 @@ function KimiCoreShell() {
           const pathMap: Record<PublicRoute, string> = {
             chat: '/',
             agents: '/agents',
+            api: '/developer',
             account: '/account',
           };
           navigate(pathMap[route], 'public', route);
@@ -176,6 +187,15 @@ function KimiCoreShell() {
             }}
             onNotify={pushToast}
           />
+        )}
+
+        {publicRoute === 'api' && (
+          <ApiPortalGuard
+            onGoPublic={() => navigate('/', 'public', 'chat')}
+            onGoAuth={() => navigate('/auth', 'auth')}
+          >
+            <DeveloperApiPage onNotify={pushToast} />
+          </ApiPortalGuard>
         )}
 
         {publicRoute === 'account' &&

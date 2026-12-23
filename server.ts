@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getEnv } from './server/config/env.ts';
 import { adminRouter } from './server/routes/admin.ts';
+import { developerRouter } from './server/routes/developer.ts';
 import { publicRouter } from './server/routes/public.ts';
 import { v1Router } from './server/routes/v1.ts';
 
@@ -38,6 +39,7 @@ app.use((req, res, next) => {
 });
 
 // Rutas backend
+app.use('/api/developer', developerRouter);
 app.use('/api', publicRouter);
 app.use('/api/admin', adminRouter);
 app.use('/v1', v1Router);

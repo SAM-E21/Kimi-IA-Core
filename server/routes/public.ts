@@ -273,6 +273,18 @@ publicRouter.get('/profile', requireAuth, async (req: Request, res: Response) =>
       response_style: 'equilibrado',
     },
     role: req.auth!.role,
+    apiAccess: req.auth!.apiGrant
+      ? {
+          enabled: req.auth!.apiGrant.enabled,
+          isSuspended: req.auth!.apiGrant.isSuspended,
+          maxKeys: req.auth!.apiGrant.maxKeys,
+          maxProjects: req.auth!.apiGrant.maxProjects,
+          maxRateLimitPerMin: req.auth!.apiGrant.maxRateLimitPerMin,
+          dailyRequestLimit: req.auth!.apiGrant.dailyRequestLimit,
+          monthlyTokenLimit: req.auth!.apiGrant.monthlyTokenLimit,
+          monthlyBudgetUsd: req.auth!.apiGrant.monthlyBudgetUsd,
+        }
+      : null,
   });
 });
 

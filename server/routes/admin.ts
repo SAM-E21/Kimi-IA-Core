@@ -7,6 +7,7 @@ import { recordAdminAudit } from '../security/auditLogger.ts';
 import { generateSecureApiKey, timingSafeEqualSecret } from '../security/crypto.ts';
 import {
   apiKeyCreateSchema,
+  apiUserGrantUpdateSchema,
   bootstrapAdminSchema,
   modelUpdateSchema,
   projectCreateSchema,
@@ -14,6 +15,12 @@ import {
   roleUpdateSchema,
   systemSettingUpdateSchema,
 } from '../security/validators.ts';
+import {
+  defaultApiUserGrant,
+  getOwnerUsageWindow,
+  loadApiUserGrants,
+  saveApiUserGrant,
+} from '../security/apiAccess.ts';
 
 import { adminChatRouter } from './adminChat.ts';
 
@@ -495,12 +502,13 @@ adminRouter.post('/api-keys/:id/revoke', async (req, res) => {
 // --- Usuarios y roles ---
 adminRouter.get('/users', async (_req, res) => {
   const supabase = getSupabaseAdmin()!;
-  const [profilesRes, rolesRes] = await Promise.all([
+  const [profilesRes, rolesRes, grants] = await Promise.all([
     supabase
       .from('profiles')
       .select('id, email, display_name, is_active, created_at, updated_at')
       .order('created_at', { ascending: false }),
     supabase.from('user_roles').select('user_id, role, assigned_at'),
+    loadApiUserGrants(),
   ]);
 
   if (profilesRes.error) {
@@ -509,11 +517,22 @@ adminRouter.get('/users', async (_req, res) => {
   }
 
   const roleMap = new Map((rolesRes.data ?? []).map((r) => [r.user_id, r]));
-  const users = (profilesRes.data ?? []).map((p) => ({
-    ...p,
-    role: roleMap.get(p.id)?.role ?? 'USER',
-    role_assigned_at: roleMap.get(p.id)?.assigned_at ?? null,
-  }));
+  const users = (profilesRes.data ?? []).map((p) => {
+    const rawRole = String(roleMap.get(p.id)?.role ?? 'USER').toUpperCase();
+    const grant = grants[p.id] ?? null;
+    const effectiveRole =
+      rawRole === 'ADMIN'
+        ? 'ADMIN'
+        : rawRole === 'API_USER' || grant?.enabled === true
+          ? 'API_USER'
+          : 'USER';
+    return {
+      ...p,
+      role: effectiveRole,
+      role_assigned_at: roleMap.get(p.id)?.assigned_at ?? grant?.updatedAt ?? null,
+      api_access: grant,
+    };
+  });
 
   res.json({ users });
 });
@@ -536,16 +555,49 @@ adminRouter.patch('/users/:id/role', async (req, res) => {
   }
 
   const supabase = getSupabaseAdmin()!;
-  const { error } = await supabase.from('user_roles').upsert({
-    user_id: req.params.id,
-    role: parsed.data.role,
+  const targetUserId = req.params.id;
+  const targetRole = parsed.data.role;
+  const now = new Date().toISOString();
+
+  // Intentar guardar en user_roles (si PostgreSQL aún no incluye API_USER en el enum, guardamos USER en BD + grant en system_settings)
+  const dbRoleToStore = targetRole === 'ADMIN' ? 'ADMIN' : targetRole === 'API_USER' ? 'API_USER' : 'USER';
+  let { error } = await supabase.from('user_roles').upsert({
+    user_id: targetUserId,
+    role: dbRoleToStore,
     assigned_by: req.auth!.userId,
-    assigned_at: new Date().toISOString(),
+    assigned_at: now,
   });
+
+  if (error && targetRole === 'API_USER') {
+    const fallbackRes = await supabase.from('user_roles').upsert({
+      user_id: targetUserId,
+      role: 'USER',
+      assigned_by: req.auth!.userId,
+      assigned_at: now,
+    });
+    error = fallbackRes.error;
+  }
 
   if (error) {
     res.status(500).json({ error: { code: 'db_error', message: 'No se pudo actualizar el rol.' } });
     return;
+  }
+
+  // Sincronizar grant del Portal API
+  const existingGrants = await loadApiUserGrants();
+  const prevGrant = existingGrants[targetUserId];
+  if (targetRole === 'API_USER') {
+    await saveApiUserGrant(
+      targetUserId,
+      { ...(prevGrant ?? defaultApiUserGrant(targetUserId, true)), enabled: true },
+      req.auth!.userId,
+    );
+  } else if (prevGrant) {
+    await saveApiUserGrant(
+      targetUserId,
+      { ...prevGrant, enabled: false },
+      req.auth!.userId,
+    );
   }
 
   await recordAdminAudit({
@@ -553,11 +605,135 @@ adminRouter.patch('/users/:id/role', async (req, res) => {
     actorEmail: req.auth!.email,
     action: 'update_user_role',
     targetType: 'user_roles',
-    targetId: req.params.id,
-    metadata: { role: parsed.data.role },
+    targetId: targetUserId,
+    metadata: { role: targetRole },
   });
 
-  res.json({ ok: true, userId: req.params.id, role: parsed.data.role });
+  res.json({ ok: true, userId: targetUserId, role: targetRole });
+});
+
+// --- Gestión detallada de Usuarios API y sus límites/gastos ---
+adminRouter.get('/api-users', async (_req, res) => {
+  const supabase = getSupabaseAdmin()!;
+  const [profilesRes, rolesRes, grants, modelsRes] = await Promise.all([
+    supabase
+      .from('profiles')
+      .select('id, email, display_name, is_active, created_at')
+      .order('created_at', { ascending: false }),
+    supabase.from('user_roles').select('user_id, role'),
+    loadApiUserGrants(),
+    supabase
+      .from('models')
+      .select('id, api_id, name, status')
+      .eq('is_enabled', true)
+      .eq('is_public', true),
+  ]);
+
+  if (profilesRes.error) {
+    res.status(500).json({ error: { code: 'db_error', message: 'Error al consultar usuarios API.' } });
+    return;
+  }
+
+  const roleMap = new Map((rolesRes.data ?? []).map((r) => [r.user_id, String(r.role).toUpperCase()]));
+  const profiles = profilesRes.data ?? [];
+
+  const rows = await Promise.all(
+    profiles.map(async (p) => {
+      const rawRole = roleMap.get(p.id) ?? 'USER';
+      const grant = grants[p.id] ?? defaultApiUserGrant(p.id, false);
+      const effectiveRole =
+        rawRole === 'ADMIN'
+          ? 'ADMIN'
+          : rawRole === 'API_USER' || grant.enabled
+            ? 'API_USER'
+            : 'USER';
+      const usage =
+        effectiveRole === 'API_USER' || effectiveRole === 'ADMIN' || grants[p.id]
+          ? await getOwnerUsageWindow(p.id)
+          : {
+              todayRequests: 0,
+              monthRequests: 0,
+              monthTokens: 0,
+              monthPromptTokens: 0,
+              monthCompletionTokens: 0,
+              monthCostUsd: 0,
+              activeKeysCount: 0,
+              projectsCount: 0,
+            };
+      return {
+        ...p,
+        role: effectiveRole,
+        grant: {
+          ...grant,
+          enabled: effectiveRole === 'API_USER',
+        },
+        usage,
+      };
+    }),
+  );
+
+  let models = (modelsRes.data ?? []).filter((m) => m.status !== 'roadmap');
+  if (models.length === 0) {
+    models = [
+      { id: 'kimi-core-general', api_id: 'core/general', name: 'Kimi Core General', status: 'available' },
+      { id: 'kimi-core-fast', api_id: 'core/fast', name: 'Kimi Core Fast', status: 'available' },
+    ];
+  }
+
+  res.json({ apiUsers: rows, availableModels: models });
+});
+
+adminRouter.put('/users/:id/api-access', async (req, res) => {
+  const parsed = apiUserGrantUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: { code: 'invalid_request', message: parsed.error.issues[0]?.message ?? 'Límites inválidos.' },
+    });
+    return;
+  }
+
+  const supabase = getSupabaseAdmin()!;
+  const targetUserId = req.params.id;
+  const { data: targetProfile } = await supabase
+    .from('profiles')
+    .select('id, email')
+    .eq('id', targetUserId)
+    .maybeSingle();
+
+  if (!targetProfile) {
+    res.status(404).json({ error: { code: 'not_found', message: 'Usuario no encontrado.' } });
+    return;
+  }
+
+  const saved = await saveApiUserGrant(
+    targetUserId,
+    {
+      userId: targetUserId,
+      ...parsed.data,
+      updatedBy: req.auth!.userId,
+      updatedAt: new Date().toISOString(),
+    },
+    req.auth!.userId,
+  );
+
+  await recordAdminAudit({
+    actorUserId: req.auth!.userId,
+    actorEmail: req.auth!.email,
+    action: parsed.data.enabled ? 'update_api_access_limits' : 'revoke_api_access',
+    targetType: 'api_user_access',
+    targetId: targetUserId,
+    metadata: {
+      email: targetProfile.email,
+      enabled: saved.enabled,
+      isSuspended: saved.isSuspended,
+      maxKeys: saved.maxKeys,
+      dailyRequestLimit: saved.dailyRequestLimit,
+      monthlyTokenLimit: saved.monthlyTokenLimit,
+      monthlyBudgetUsd: saved.monthlyBudgetUsd,
+    },
+  });
+
+  res.json({ ok: true, grant: saved });
 });
 
 // --- Logs y auditoría ---

@@ -1,21 +1,31 @@
 import type { NextFunction, Request, Response } from 'express';
 import { getSupabaseAdmin } from '../db/supabase.ts';
+import {
+  getApiUserGrant,
+  getOwnerUsageWindow,
+  type ApiUserGrant,
+} from '../security/apiAccess.ts';
 import { hashApiKey, timingSafeEqualHex } from '../security/crypto.ts';
 import { sharedRateLimiter } from '../security/rateLimiter.ts';
+
+export type AppRole = 'USER' | 'API_USER' | 'ADMIN';
 
 export interface AuthContext {
   userId: string;
   email: string;
-  role: 'USER' | 'ADMIN';
+  role: AppRole;
   accessToken: string;
+  apiGrant: ApiUserGrant | null;
 }
 
 export interface ApiKeyContext {
   id: string;
   name: string;
   projectId: string;
+  ownerUserId: string | null;
   permissions: string[];
   rateLimitPerMin: number;
+  allowedModels: string[];
 }
 
 declare global {
@@ -36,7 +46,7 @@ function extractBearerToken(req: Request): string | null {
 
 /**
  * Autenticación real contra Supabase Auth.
- * El rol se consulta exclusivamente en PostgreSQL (`user_roles`), nunca desde el cliente.
+ * El rol se verifica exclusivamente en el servidor (`user_roles` + permisos `api_user_access_v1`).
  */
 export async function requireAuth(req: Request, res: Response, next: NextFunction) {
   const supabase = getSupabaseAdmin();
@@ -74,13 +84,13 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
       return;
     }
 
-    const { data: profileRow } = await supabase
-      .from('profiles')
-      .select('is_active')
-      .eq('id', data.user.id)
-      .maybeSingle();
+    const [profileRes, roleRes, apiGrant] = await Promise.all([
+      supabase.from('profiles').select('is_active').eq('id', data.user.id).maybeSingle(),
+      supabase.from('user_roles').select('role').eq('user_id', data.user.id).maybeSingle(),
+      getApiUserGrant(data.user.id),
+    ]);
 
-    if (profileRow && profileRow.is_active === false) {
+    if (profileRes.data && profileRes.data.is_active === false) {
       res.status(403).json({
         error: {
           code: 'account_disabled',
@@ -90,14 +100,8 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
       return;
     }
 
-    const { data: roleRow, error: roleError } = await supabase
-      .from('user_roles')
-      .select('role')
-      .eq('user_id', data.user.id)
-      .maybeSingle();
-
-    if (roleError) {
-      console.error('[auth] error reading user_roles:', roleError.code, roleError.message);
+    if (roleRes.error) {
+      console.error('[auth] error reading user_roles:', roleRes.error.code, roleRes.error.message);
       res.status(500).json({
         error: {
           code: 'role_lookup_failed',
@@ -107,13 +111,20 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
       return;
     }
 
-    const verifiedRole: 'USER' | 'ADMIN' = roleRow?.role === 'ADMIN' ? 'ADMIN' : 'USER';
+    const rawDbRole = String(roleRes.data?.role ?? 'USER').toUpperCase();
+    let verifiedRole: AppRole = 'USER';
+    if (rawDbRole === 'ADMIN') {
+      verifiedRole = 'ADMIN';
+    } else if (rawDbRole === 'API_USER' || apiGrant?.enabled === true) {
+      verifiedRole = 'API_USER';
+    }
 
     req.auth = {
       userId: data.user.id,
       email: data.user.email ?? '',
       role: verifiedRole,
       accessToken: token,
+      apiGrant,
     };
     next();
   } catch {
@@ -151,8 +162,36 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction) {
 }
 
 /**
+ * Permite acceso exclusivamente al Portal API (`/api/developer/*`) a usuarios con rol API_USER o ADMIN.
+ * No otorga ningún privilegio sobre `/api/admin/*`.
+ */
+export function requireApiPortalAccess(req: Request, res: Response, next: NextFunction) {
+  if (!req.auth) {
+    res.status(401).json({
+      error: {
+        code: 'unauthorized',
+        message: 'Inicia sesión para acceder al Portal API.',
+      },
+    });
+    return;
+  }
+
+  if (req.auth.role !== 'API_USER' && req.auth.role !== 'ADMIN') {
+    res.status(403).json({
+      error: {
+        code: 'api_portal_forbidden',
+        message: 'Tu cuenta aún no tiene permiso para crear o gestionar API Keys. Solicítalo a un administrador.',
+      },
+    });
+    return;
+  }
+
+  next();
+}
+
+/**
  * Validación de API Keys criptográficas para endpoints `/v1/*`.
- * Compara únicamente hashes almacenados en PostgreSQL y aplica límite por minuto.
+ * Verifica hash en PostgreSQL, rate limit por minuto y cuotas asignadas por admin al propietario.
  */
 export function requireApiKey(requiredScope?: string) {
   return async (req: Request, res: Response, next: NextFunction) => {
@@ -182,7 +221,7 @@ export function requireApiKey(requiredScope?: string) {
       const candidateHash = hashApiKey(rawKey);
       const { data: keyRow, error } = await supabase
         .from('api_keys')
-        .select('id, name, project_id, permissions, rate_limit_per_min, status, key_hash')
+        .select('id, name, project_id, permissions, rate_limit_per_min, status, key_hash, created_by')
         .eq('key_hash', candidateHash)
         .maybeSingle();
 
@@ -217,9 +256,93 @@ export function requireApiKey(requiredScope?: string) {
         return;
       }
 
-      const limit = Math.max(1, Number(keyRow.rate_limit_per_min || 60));
-      const rate = sharedRateLimiter.consume(`apikey:${keyRow.id}`, limit, 60_000);
-      res.setHeader('X-RateLimit-Limit', String(limit));
+      // Verificar suspensión y cuotas asignadas por admin al dueño (si aplica y no es ADMIN)
+      let ownerAllowedModels: string[] = [];
+      let effectiveRateLimit = Math.max(1, Number(keyRow.rate_limit_per_min || 60));
+
+      if (keyRow.created_by) {
+        const [ownerProfileRes, ownerRoleRes, ownerGrant] = await Promise.all([
+          supabase.from('profiles').select('is_active').eq('id', keyRow.created_by).maybeSingle(),
+          supabase.from('user_roles').select('role').eq('user_id', keyRow.created_by).maybeSingle(),
+          getApiUserGrant(keyRow.created_by),
+        ]);
+
+        if (ownerProfileRes.data && ownerProfileRes.data.is_active === false) {
+          res.status(403).json({
+            error: {
+              code: 'account_disabled',
+              message: 'La cuenta propietaria de esta API Key ha sido deshabilitada.',
+            },
+          });
+          return;
+        }
+
+        const isOwnerAdmin = ownerRoleRes.data?.role === 'ADMIN';
+
+        if (!isOwnerAdmin && ownerGrant) {
+          if (!ownerGrant.enabled || ownerGrant.isSuspended) {
+            res.status(403).json({
+              error: {
+                code: 'api_access_suspended',
+                message: 'El acceso API de esta cuenta está pausado o deshabilitado por un administrador.',
+              },
+            });
+            return;
+          }
+
+          if (requiredScope && !ownerGrant.allowedScopes.includes(requiredScope as never)) {
+            res.status(403).json({
+              error: {
+                code: 'scope_restricted',
+                message: `El administrador ha restringido el permiso ${requiredScope} para esta cuenta.`,
+              },
+            });
+            return;
+          }
+
+          effectiveRateLimit = Math.min(effectiveRateLimit, Math.max(1, ownerGrant.maxRateLimitPerMin));
+          ownerAllowedModels = Array.isArray(ownerGrant.allowedModels) ? ownerGrant.allowedModels : [];
+
+          if (
+            requiredScope === 'chat:write' &&
+            (ownerGrant.dailyRequestLimit > 0 ||
+              ownerGrant.monthlyTokenLimit > 0 ||
+              ownerGrant.monthlyBudgetUsd > 0)
+          ) {
+            const usage = await getOwnerUsageWindow(keyRow.created_by);
+            if (ownerGrant.dailyRequestLimit > 0 && usage.todayRequests >= ownerGrant.dailyRequestLimit) {
+              res.status(429).json({
+                error: {
+                  code: 'daily_quota_exceeded',
+                  message: `Se alcanzó el límite diario de solicitudes (${ownerGrant.dailyRequestLimit}).`,
+                },
+              });
+              return;
+            }
+            if (ownerGrant.monthlyTokenLimit > 0 && usage.monthTokens >= ownerGrant.monthlyTokenLimit) {
+              res.status(429).json({
+                error: {
+                  code: 'monthly_quota_exceeded',
+                  message: `Se alcanzó la cuota mensual de tokens (${ownerGrant.monthlyTokenLimit}).`,
+                },
+              });
+              return;
+            }
+            if (ownerGrant.monthlyBudgetUsd > 0 && usage.monthCostUsd >= ownerGrant.monthlyBudgetUsd) {
+              res.status(429).json({
+                error: {
+                  code: 'monthly_budget_exceeded',
+                  message: `Se alcanzó el presupuesto mensual estimado ($${ownerGrant.monthlyBudgetUsd.toFixed(2)} USD).`,
+                },
+              });
+              return;
+            }
+          }
+        }
+      }
+
+      const rate = sharedRateLimiter.consume(`apikey:${keyRow.id}`, effectiveRateLimit, 60_000);
+      res.setHeader('X-RateLimit-Limit', String(effectiveRateLimit));
       res.setHeader('X-RateLimit-Remaining', String(rate.remaining));
 
       if (!rate.allowed) {
@@ -243,8 +366,10 @@ export function requireApiKey(requiredScope?: string) {
         id: keyRow.id,
         name: keyRow.name,
         projectId: keyRow.project_id,
+        ownerUserId: keyRow.created_by ?? null,
         permissions,
-        rateLimitPerMin: limit,
+        rateLimitPerMin: effectiveRateLimit,
+        allowedModels: ownerAllowedModels,
       };
       next();
     } catch {

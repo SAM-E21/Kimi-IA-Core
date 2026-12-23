@@ -105,7 +105,7 @@ export const modelUpdateSchema = z.object({
 });
 
 export const roleUpdateSchema = z.object({
-  role: z.enum(['USER', 'ADMIN']),
+  role: z.enum(['USER', 'API_USER', 'ADMIN']),
 });
 
 export const systemSettingUpdateSchema = z.object({
@@ -184,4 +184,38 @@ export const adminMemoryUpdateSchema = z.object({
   category: adminMemoryCategorySchema.optional(),
   content: z.string().trim().min(1).max(2000).optional(),
   is_pinned: z.boolean().optional(),
+});
+
+export const apiUserGrantUpdateSchema = z.object({
+  enabled: z.boolean(),
+  isSuspended: z.boolean().optional().default(false),
+  maxKeys: z.number().int().min(1).max(50).optional().default(3),
+  maxProjects: z.number().int().min(1).max(20).optional().default(2),
+  maxRateLimitPerMin: z.number().int().min(1).max(1000).optional().default(30),
+  dailyRequestLimit: z.number().int().min(0).max(1_000_000).optional().default(200),
+  monthlyTokenLimit: z.number().int().min(0).max(500_000_000).optional().default(500_000),
+  monthlyBudgetUsd: z.number().min(0).max(100_000).optional().default(5),
+  allowedScopes: z
+    .array(z.enum(['chat:write', 'models:read', 'usage:read']))
+    .min(1)
+    .optional()
+    .default(['chat:write', 'models:read', 'usage:read']),
+  allowedModels: z.array(z.string().trim().min(1).max(120)).max(30).optional().default([]),
+  notes: z.string().max(400).optional().default(''),
+});
+
+export const developerProjectCreateSchema = z.object({
+  name: z.string().trim().min(2, 'El nombre es obligatorio.').max(80),
+  description: z.string().trim().max(400).optional().default(''),
+  environment: z.enum(['Producción', 'Desarrollo', 'Pruebas']).optional().default('Desarrollo'),
+  default_model_id: z.string().trim().max(120).optional().nullable(),
+});
+
+export const developerApiKeyCreateSchema = z.object({
+  name: z.string().trim().min(2, 'Asigna un nombre a la API Key.').max(100),
+  project_id: z.string().uuid('Selecciona un proyecto válido.'),
+  permissions: z
+    .array(z.enum(['chat:write', 'models:read', 'usage:read']))
+    .min(1, 'Selecciona al menos un permiso.'),
+  rate_limit_per_min: z.number().int().min(1).max(1000).optional(),
 });

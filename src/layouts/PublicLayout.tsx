@@ -1,9 +1,9 @@
-import { Bot, LogOut, MessageSquare, Shield, User } from 'lucide-react';
+import { Bot, KeyRound, LogOut, MessageSquare, Shield, User } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { useAuth } from '../auth/AuthContext';
 import { KimiLogo } from '../components/ui/KimiLogo';
 
-export type PublicRoute = 'chat' | 'agents' | 'account';
+export type PublicRoute = 'chat' | 'agents' | 'api' | 'account';
 
 interface PublicLayoutProps {
   activeRoute: PublicRoute;
@@ -24,7 +24,7 @@ export function PublicLayout({
   onOpenAdmin,
   children,
 }: PublicLayoutProps) {
-  const { session, profile, isAdmin, signOut } = useAuth();
+  const { session, profile, isAdmin, hasApiAccess, signOut } = useAuth();
 
   return (
     <div className="flex flex-col h-screen w-full overflow-hidden bg-[#090909] text-[#F5F5F5]">
@@ -68,6 +68,21 @@ export function PublicLayout({
             <Bot className="w-4 h-4" />
             <span>Agentes</span>
           </button>
+
+          {session && hasApiAccess && (
+            <button
+              type="button"
+              onClick={() => onNavigate('api')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeRoute === 'api'
+                  ? 'bg-[#1A1A1A] text-[#F5F5F5]'
+                  : 'text-[#A3A3A3] hover:text-[#F5F5F5]'
+              }`}
+            >
+              <KeyRound className="w-4 h-4 text-[#E53935]" />
+              <span>APIs</span>
+            </button>
+          )}
 
           {session && (
             <button

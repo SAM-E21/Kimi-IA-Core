@@ -46,6 +46,7 @@ export type AdminSection =
   | 'logs'
   | 'users'
   | 'roles'
+  | 'api-users'
   | 'accounts'
   | 'configuration'
   | 'security'
@@ -95,6 +96,7 @@ const ADMIN_GROUPS: Array<{
     items: [
       { id: 'users', label: 'Users', icon: <Users className="w-4 h-4" /> },
       { id: 'roles', label: 'Roles', icon: <UserCog className="w-4 h-4" /> },
+      { id: 'api-users', label: 'Acceso API', icon: <KeyRound className="w-4 h-4" /> },
       { id: 'accounts', label: 'Accounts', icon: <Shield className="w-4 h-4" /> },
     ],
   },
