@@ -9,6 +9,7 @@ import {
   FileText,
   FolderKanban,
   GitBranch,
+  Globe,
   KeyRound,
   LayoutDashboard,
   Menu,
@@ -50,6 +51,7 @@ export type AdminSection =
   | 'accounts'
   | 'configuration'
   | 'security'
+  | 'site-content'
   | 'system-logs';
 
 const ADMIN_GROUPS: Array<{
@@ -103,6 +105,7 @@ const ADMIN_GROUPS: Array<{
   {
     label: 'SYSTEM',
     items: [
+      { id: 'site-content', label: 'Sitio e Info', icon: <Globe className="w-4 h-4" /> },
       { id: 'configuration', label: 'Configuration', icon: <Settings className="w-4 h-4" /> },
       { id: 'security', label: 'Security', icon: <Shield className="w-4 h-4" /> },
       { id: 'system-logs', label: 'System logs', icon: <ScrollText className="w-4 h-4" /> },

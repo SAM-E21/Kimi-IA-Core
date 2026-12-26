@@ -1,17 +1,29 @@
 import { Router, type Request, type Response } from 'express';
 import { requireAuth } from '../auth/middleware.ts';
 import { getEnv, getServiceStatus } from '../config/env.ts';
+import { loadSiteContent } from '../config/siteContent.ts';
 import { getSupabaseAdmin } from '../db/supabase.ts';
 import { listAdaptersStatus, resolveModelRoute } from '../providers/registry.ts';
 import { recordUsageLog } from '../security/auditLogger.ts';
 import { buildSafeSystemInstruction } from '../security/promptGuard.ts';
 import { createIpRateLimitMiddleware } from '../security/rateLimiter.ts';
 import {
+  createFolderRecord,
+  loadUserAiPreferences,
+  loadUserFoldersStore,
+  saveUserAiPreferences,
+  saveUserFoldersStore,
+} from '../security/userWorkspace.ts';
+import {
   agentCreateSchema,
   agentUpdateSchema,
+  conversationUpdateSchema,
+  messageEditSchema,
   previewChatRequestSchema,
   profileUpdateSchema,
   publicChatRequestSchema,
+  userFolderCreateSchema,
+  userFolderUpdateSchema,
 } from '../security/validators.ts';
 
 export const publicRouter = Router();
@@ -43,6 +55,26 @@ publicRouter.get('/config/public', (_req, res) => {
       geminiConfigured: status.geminiConfigured,
     },
   });
+});
+
+/**
+ * Contenido público del sitio (Sobre nosotros, modelos/familias, blog publicado y términos).
+ */
+publicRouter.get('/site-content', async (_req, res) => {
+  try {
+    const content = await loadSiteContent();
+    res.json({
+      brand: content.brand,
+      families: content.families,
+      posts: content.posts.filter((p) => p.published),
+      terms: content.terms,
+      updatedAt: content.updatedAt,
+    });
+  } catch {
+    res.status(500).json({
+      error: { code: 'db_error', message: 'No se pudo cargar la información del sitio.' },
+    });
+  }
 });
 
 publicRouter.get('/health', async (_req, res) => {
@@ -257,11 +289,14 @@ publicRouter.post('/public/preview-chat', previewRateLimit, async (req, res) => 
 
 publicRouter.get('/profile', requireAuth, async (req: Request, res: Response) => {
   const supabase = getSupabaseAdmin()!;
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('id, email, display_name, avatar_url, preferred_model_id, response_style, created_at')
-    .eq('id', req.auth!.userId)
-    .maybeSingle();
+  const [{ data: profile }, preferences] = await Promise.all([
+    supabase
+      .from('profiles')
+      .select('id, email, display_name, avatar_url, preferred_model_id, response_style, created_at')
+      .eq('id', req.auth!.userId)
+      .maybeSingle(),
+    loadUserAiPreferences(req.auth!.userId),
+  ]);
 
   res.json({
     profile: profile ?? {
@@ -272,6 +307,7 @@ publicRouter.get('/profile', requireAuth, async (req: Request, res: Response) =>
       preferred_model_id: null,
       response_style: 'equilibrado',
     },
+    preferences,
     role: req.auth!.role,
     apiAccess: req.auth!.apiGrant
       ? {
@@ -298,19 +334,148 @@ publicRouter.patch('/profile', requireAuth, async (req: Request, res: Response) 
   }
 
   const supabase = getSupabaseAdmin()!;
-  const { data, error } = await supabase
-    .from('profiles')
-    .update(parsed.data)
-    .eq('id', req.auth!.userId)
-    .select('id, email, display_name, avatar_url, preferred_model_id, response_style')
-    .single();
+  const profilePatch: Record<string, unknown> = {};
+  if (parsed.data.display_name !== undefined) profilePatch.display_name = parsed.data.display_name;
+  if (parsed.data.preferred_model_id !== undefined) {
+    profilePatch.preferred_model_id = parsed.data.preferred_model_id || null;
+  }
+  if (parsed.data.response_style !== undefined) {
+    profilePatch.response_style = parsed.data.response_style;
+  }
 
-  if (error) {
+  const prefsPatch: Record<string, unknown> = {};
+  if (parsed.data.avatarText !== undefined) prefsPatch.avatarText = parsed.data.avatarText;
+  if (parsed.data.accentColor !== undefined) prefsPatch.accentColor = parsed.data.accentColor;
+  if (parsed.data.aboutUser !== undefined) prefsPatch.aboutUser = parsed.data.aboutUser;
+  if (parsed.data.customInstructions !== undefined) {
+    prefsPatch.customInstructions = parsed.data.customInstructions;
+  }
+  if (parsed.data.tone !== undefined) prefsPatch.tone = parsed.data.tone;
+  if (parsed.data.responseLength !== undefined) {
+    prefsPatch.responseLength = parsed.data.responseLength;
+  }
+  if (parsed.data.language !== undefined) prefsPatch.language = parsed.data.language;
+  if (parsed.data.useCustomPreferences !== undefined) {
+    prefsPatch.useCustomPreferences = parsed.data.useCustomPreferences;
+  }
+
+  const [profileResult, preferences] = await Promise.all([
+    Object.keys(profilePatch).length > 0
+      ? supabase
+          .from('profiles')
+          .update(profilePatch)
+          .eq('id', req.auth!.userId)
+          .select('id, email, display_name, avatar_url, preferred_model_id, response_style')
+          .single()
+      : supabase
+          .from('profiles')
+          .select('id, email, display_name, avatar_url, preferred_model_id, response_style')
+          .eq('id', req.auth!.userId)
+          .maybeSingle(),
+    Object.keys(prefsPatch).length > 0
+      ? saveUserAiPreferences(req.auth!.userId, prefsPatch)
+      : loadUserAiPreferences(req.auth!.userId),
+  ]);
+
+  if (profileResult.error) {
     res.status(500).json({ error: { code: 'db_error', message: 'No se pudo actualizar el perfil.' } });
     return;
   }
 
-  res.json({ profile: data });
+  res.json({ profile: profileResult.data, preferences });
+});
+
+// --- Carpetas / proyectos personales del usuario (independientes de Admin) ---
+publicRouter.get('/folders', requireAuth, async (req, res) => {
+  try {
+    const store = await loadUserFoldersStore(req.auth!.userId);
+    res.json({ folders: store.folders, conversationMap: store.conversationMap });
+  } catch {
+    res.status(500).json({ error: { code: 'db_error', message: 'Error al cargar carpetas.' } });
+  }
+});
+
+publicRouter.post('/folders', requireAuth, async (req, res) => {
+  const parsed = userFolderCreateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: { code: 'invalid_request', message: parsed.error.issues[0]?.message ?? 'Datos inválidos.' },
+    });
+    return;
+  }
+
+  try {
+    const store = await loadUserFoldersStore(req.auth!.userId);
+    if (store.folders.length >= 40) {
+      res.status(400).json({
+        error: { code: 'folder_limit', message: 'Alcanzaste el máximo de 40 carpetas personales.' },
+      });
+      return;
+    }
+    const folder = createFolderRecord(parsed.data);
+    store.folders = [folder, ...store.folders];
+    await saveUserFoldersStore(req.auth!.userId, store);
+    res.status(201).json({ folder });
+  } catch {
+    res.status(500).json({ error: { code: 'db_error', message: 'No se pudo crear la carpeta.' } });
+  }
+});
+
+publicRouter.patch('/folders/:id', requireAuth, async (req, res) => {
+  const parsed = userFolderUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: { code: 'invalid_request', message: parsed.error.issues[0]?.message ?? 'Datos inválidos.' },
+    });
+    return;
+  }
+
+  try {
+    const store = await loadUserFoldersStore(req.auth!.userId);
+    const idx = store.folders.findIndex((f) => f.id === req.params.id);
+    if (idx < 0) {
+      res.status(404).json({ error: { code: 'not_found', message: 'Carpeta no encontrada.' } });
+      return;
+    }
+    const prev = store.folders[idx];
+    const updated = {
+      ...prev,
+      ...(parsed.data.name !== undefined ? { name: parsed.data.name.trim() } : {}),
+      ...(parsed.data.description !== undefined ? { description: parsed.data.description.trim() } : {}),
+      ...(parsed.data.color !== undefined ? { color: parsed.data.color } : {}),
+      ...(parsed.data.instructions !== undefined ? { instructions: parsed.data.instructions.trim() } : {}),
+      ...(parsed.data.defaultModelId !== undefined
+        ? { defaultModelId: parsed.data.defaultModelId || null }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    store.folders[idx] = updated;
+    await saveUserFoldersStore(req.auth!.userId, store);
+    res.json({ folder: updated });
+  } catch {
+    res.status(500).json({ error: { code: 'db_error', message: 'No se pudo actualizar la carpeta.' } });
+  }
+});
+
+publicRouter.delete('/folders/:id', requireAuth, async (req, res) => {
+  try {
+    const store = await loadUserFoldersStore(req.auth!.userId);
+    const exists = store.folders.some((f) => f.id === req.params.id);
+    if (!exists) {
+      res.status(404).json({ error: { code: 'not_found', message: 'Carpeta no encontrada.' } });
+      return;
+    }
+    store.folders = store.folders.filter((f) => f.id !== req.params.id);
+    for (const [convId, fId] of Object.entries(store.conversationMap)) {
+      if (fId === req.params.id) {
+        delete store.conversationMap[convId];
+      }
+    }
+    await saveUserFoldersStore(req.auth!.userId, store);
+    res.json({ deleted: true });
+  } catch {
+    res.status(500).json({ error: { code: 'db_error', message: 'No se pudo eliminar la carpeta.' } });
+  }
 });
 
 // --- Agentes personalizados ---
@@ -444,20 +609,24 @@ publicRouter.delete('/agents/:id', requireAuth, async (req, res) => {
 // --- Conversaciones y mensajes ---
 publicRouter.get('/conversations', requireAuth, async (req, res) => {
   const supabase = getSupabaseAdmin()!;
+  const userId = req.auth!.userId;
   const agentId = typeof req.query.agentId === 'string' ? req.query.agentId : undefined;
+  const folderFilter = typeof req.query.folderId === 'string' ? req.query.folderId : undefined;
+  const searchQuery = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
 
   let query = supabase
     .from('conversations')
     .select('id, title, agent_id, model_id, created_at, updated_at')
-    .eq('user_id', req.auth!.userId)
+    .eq('user_id', userId)
     .order('updated_at', { ascending: false });
 
   if (agentId) {
     query = query.eq('agent_id', agentId);
   }
 
-  let { data, error } = await query;
-  if (error) {
+  const [convsRes, folderStore] = await Promise.all([query, loadUserFoldersStore(userId)]);
+  let data = convsRes.data;
+  if (convsRes.error) {
     res.status(500).json({ error: { code: 'db_error', message: 'Error al cargar conversaciones.' } });
     return;
   }
@@ -466,7 +635,7 @@ publicRouter.get('/conversations', requireAuth, async (req, res) => {
     const dedicated = await supabase
       .from('conversations')
       .select('id')
-      .eq('user_id', req.auth!.userId)
+      .eq('user_id', userId)
       .eq('is_admin_private', true);
 
     if (!dedicated.error) {
@@ -476,7 +645,7 @@ publicRouter.get('/conversations', requireAuth, async (req, res) => {
       const { data: metaRow } = await supabase
         .from('system_settings')
         .select('value')
-        .eq('key', `admin_chats_meta_${req.auth!.userId}`)
+        .eq('key', `admin_chats_meta_${userId}`)
         .maybeSingle();
       if (metaRow?.value && typeof metaRow.value === 'object' && !Array.isArray(metaRow.value)) {
         const metaMap = metaRow.value as Record<string, { is_admin_private?: boolean }>;
@@ -485,7 +654,108 @@ publicRouter.get('/conversations', requireAuth, async (req, res) => {
     }
   }
 
-  res.json({ conversations: data ?? [] });
+  let items = (data ?? []).map((c) => ({
+    ...c,
+    folder_id: folderStore.conversationMap[c.id] ?? null,
+    match_snippet: null as string | null,
+  }));
+
+  if (folderFilter === '__none__') {
+    items = items.filter((c) => !c.folder_id);
+  } else if (folderFilter) {
+    items = items.filter((c) => c.folder_id === folderFilter);
+  }
+
+  if (searchQuery.length >= 2 && items.length > 0) {
+    const allowedIds = new Set(items.map((c) => c.id));
+    const safePattern = `%${searchQuery.replace(/[%_\\]/g, '\\$&')}%`;
+    const { data: matchedMsgs } = await supabase
+      .from('messages')
+      .select('conversation_id, content')
+      .eq('user_id', userId)
+      .ilike('content', safePattern)
+      .order('created_at', { ascending: false })
+      .limit(120);
+
+    const snippetMap = new Map<string, string>();
+    for (const m of matchedMsgs ?? []) {
+      if (!allowedIds.has(m.conversation_id) || snippetMap.has(m.conversation_id)) continue;
+      const raw = String(m.content || '').replace(/\s+/g, ' ').trim();
+      const idx = raw.toLowerCase().indexOf(searchQuery);
+      if (idx >= 0) {
+        const startIdx = Math.max(0, idx - 28);
+        const endIdx = Math.min(raw.length, idx + searchQuery.length + 42);
+        const prefix = startIdx > 0 ? '…' : '';
+        const suffix = endIdx < raw.length ? '…' : '';
+        snippetMap.set(m.conversation_id, `${prefix}${raw.slice(startIdx, endIdx)}${suffix}`);
+      }
+    }
+
+    items = items
+      .filter((c) => c.title.toLowerCase().includes(searchQuery) || snippetMap.has(c.id))
+      .map((c) => ({ ...c, match_snippet: snippetMap.get(c.id) ?? null }));
+  }
+
+  res.json({ conversations: items });
+});
+
+publicRouter.patch('/conversations/:id', requireAuth, async (req, res) => {
+  const parsed = conversationUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: { code: 'invalid_request', message: parsed.error.issues[0]?.message ?? 'Datos inválidos.' },
+    });
+    return;
+  }
+
+  const supabase = getSupabaseAdmin()!;
+  const userId = req.auth!.userId;
+  const { data: conv } = await supabase
+    .from('conversations')
+    .select('id, title')
+    .eq('id', req.params.id)
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  if (!conv) {
+    res.status(404).json({ error: { code: 'not_found', message: 'Conversación no encontrada.' } });
+    return;
+  }
+
+  let updatedTitle = conv.title;
+  if (parsed.data.title !== undefined) {
+    const { data: up, error } = await supabase
+      .from('conversations')
+      .update({ title: parsed.data.title })
+      .eq('id', req.params.id)
+      .eq('user_id', userId)
+      .select('title')
+      .single();
+    if (error) {
+      res.status(500).json({ error: { code: 'db_error', message: 'No se pudo renombrar el chat.' } });
+      return;
+    }
+    updatedTitle = up.title;
+  }
+
+  let folderId: string | null | undefined;
+  if (parsed.data.folderId !== undefined) {
+    const store = await loadUserFoldersStore(userId);
+    if (parsed.data.folderId !== null && !store.folders.some((f) => f.id === parsed.data.folderId)) {
+      res.status(404).json({ error: { code: 'folder_not_found', message: 'Carpeta no encontrada.' } });
+      return;
+    }
+    if (parsed.data.folderId === null) {
+      delete store.conversationMap[req.params.id];
+      folderId = null;
+    } else {
+      store.conversationMap[req.params.id] = parsed.data.folderId;
+      folderId = parsed.data.folderId;
+    }
+    await saveUserFoldersStore(userId, store);
+  }
+
+  res.json({ id: req.params.id, title: updatedTitle, folder_id: folderId });
 });
 
 publicRouter.get('/conversations/:id/messages', requireAuth, async (req, res) => {
@@ -516,13 +786,71 @@ publicRouter.get('/conversations/:id/messages', requireAuth, async (req, res) =>
   res.json({ messages: data ?? [] });
 });
 
+/**
+ * Edita un mensaje del usuario y elimina los mensajes posteriores para regenerar desde ahí.
+ */
+publicRouter.patch('/conversations/:id/messages/:messageId', requireAuth, async (req, res) => {
+  const parsed = messageEditSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: { code: 'invalid_request', message: parsed.error.issues[0]?.message ?? 'Contenido inválido.' },
+    });
+    return;
+  }
+
+  const supabase = getSupabaseAdmin()!;
+  const userId = req.auth!.userId;
+  const { data: targetMsg } = await supabase
+    .from('messages')
+    .select('id, role, created_at')
+    .eq('id', req.params.messageId)
+    .eq('conversation_id', req.params.id)
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  if (!targetMsg || targetMsg.role !== 'user') {
+    res.status(404).json({
+      error: { code: 'not_found', message: 'Solo puedes editar mensajes propios enviados por ti.' },
+    });
+    return;
+  }
+
+  const { error: updErr } = await supabase
+    .from('messages')
+    .update({ content: parsed.data.content })
+    .eq('id', targetMsg.id)
+    .eq('user_id', userId);
+
+  if (updErr) {
+    res.status(500).json({ error: { code: 'db_error', message: 'No se pudo actualizar el mensaje.' } });
+    return;
+  }
+
+  // Eliminar mensajes posteriores en esta misma conversación para regenerar limpiamente
+  await supabase
+    .from('messages')
+    .delete()
+    .eq('conversation_id', req.params.id)
+    .eq('user_id', userId)
+    .gt('created_at', targetMsg.created_at);
+
+  await supabase
+    .from('conversations')
+    .update({ updated_at: new Date().toISOString() })
+    .eq('id', req.params.id)
+    .eq('user_id', userId);
+
+  res.json({ id: targetMsg.id, content: parsed.data.content, truncatedAfter: true });
+});
+
 publicRouter.delete('/conversations/:id', requireAuth, async (req, res) => {
   const supabase = getSupabaseAdmin()!;
+  const userId = req.auth!.userId;
   const { error, count } = await supabase
     .from('conversations')
     .delete({ count: 'exact' })
     .eq('id', req.params.id)
-    .eq('user_id', req.auth!.userId);
+    .eq('user_id', userId);
 
   if (error) {
     res.status(500).json({ error: { code: 'db_error', message: 'No se pudo eliminar la conversación.' } });
@@ -532,6 +860,18 @@ publicRouter.delete('/conversations/:id', requireAuth, async (req, res) => {
     res.status(404).json({ error: { code: 'not_found', message: 'Conversación no encontrada.' } });
     return;
   }
+
+  // Limpiar referencia de carpeta si existía
+  loadUserFoldersStore(userId)
+    .then((store) => {
+      if (store.conversationMap[req.params.id]) {
+        delete store.conversationMap[req.params.id];
+        return saveUserFoldersStore(userId, store);
+      }
+      return undefined;
+    })
+    .catch(() => undefined);
+
   res.json({ deleted: true });
 });
 
@@ -597,7 +937,32 @@ publicRouter.post('/chat', requireAuth, async (req, res) => {
     agentRow = ag;
   }
 
-  const requestedModel = parsed.data.modelId || agentRow?.default_model_id || undefined;
+  const [folderStore, userPrefs, profileRowRes] = await Promise.all([
+    loadUserFoldersStore(userId),
+    loadUserAiPreferences(userId),
+    supabase
+      .from('profiles')
+      .select('response_style, preferred_model_id')
+      .eq('id', userId)
+      .maybeSingle(),
+  ]);
+
+  const activeFolderId =
+    parsed.data.folderId !== undefined
+      ? parsed.data.folderId
+      : conversationId
+        ? folderStore.conversationMap[conversationId] ?? null
+        : null;
+  const activeFolder = activeFolderId
+    ? folderStore.folders.find((f) => f.id === activeFolderId) ?? null
+    : null;
+
+  const requestedModel =
+    parsed.data.modelId ||
+    agentRow?.default_model_id ||
+    activeFolder?.defaultModelId ||
+    profileRowRes.data?.preferred_model_id ||
+    undefined;
   const route = await resolveModelRoute(requestedModel);
 
   if (!route.adapter.isConfigured()) {
@@ -647,6 +1012,11 @@ publicRouter.post('/chat', requireAuth, async (req, res) => {
       return;
     }
     conversationId = createdConv.id;
+
+    if (activeFolder && conversationId) {
+      folderStore.conversationMap[conversationId] = activeFolder.id;
+      await saveUserFoldersStore(userId, folderStore).catch(() => undefined);
+    }
   }
 
   // Cargar los 30 mensajes MÁS RECIENTES (y guardar el mensaje del usuario en paralelo)
@@ -673,17 +1043,36 @@ publicRouter.post('/chat', requireAuth, async (req, res) => {
   const [{ data: recentHistoryRows }] = await Promise.all([historyPromise, userInsertPromise]);
   const historyRows = [...(recentHistoryRows ?? [])].reverse();
 
-  const messagesToSend = [
-    ...historyRows.map((h) => ({
-      role: h.role as 'user' | 'assistant' | 'system',
-      content: h.content,
-    })),
-    {
-      role: 'user' as const,
-      content: displayText,
-      ...(attachments.length > 0 ? { attachments } : {}),
-    },
-  ];
+  let regenRows = historyRows;
+  if (parsed.data.regenerate) {
+    let lastUserIdx = -1;
+    for (let i = historyRows.length - 1; i >= 0; i -= 1) {
+      if (historyRows[i].role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    regenRows = lastUserIdx >= 0 ? historyRows.slice(0, lastUserIdx + 1) : [];
+  }
+
+  const messagesToSend = parsed.data.regenerate
+    ? regenRows.length > 0
+      ? regenRows.map((h) => ({
+          role: h.role as 'user' | 'assistant' | 'system',
+          content: h.content,
+        }))
+      : [{ role: 'user' as const, content: displayText }]
+    : [
+        ...historyRows.map((h) => ({
+          role: h.role as 'user' | 'assistant' | 'system',
+          content: h.content,
+        })),
+        {
+          role: 'user' as const,
+          content: displayText,
+          ...(attachments.length > 0 ? { attachments } : {}),
+        },
+      ];
 
   const effectiveThinking =
     parsed.data.thinkingLevel ??
@@ -701,6 +1090,21 @@ publicRouter.post('/chat', requireAuth, async (req, res) => {
           communicationStyle: agentRow.communication_style,
         }
       : null,
+    {
+      userPreferences: userPrefs.useCustomPreferences
+        ? {
+            responseStyle: profileRowRes.data?.response_style ?? undefined,
+            tone: userPrefs.tone,
+            responseLength: userPrefs.responseLength,
+            language: userPrefs.language,
+            aboutUser: userPrefs.aboutUser,
+            customInstructions: userPrefs.customInstructions,
+          }
+        : null,
+      folder: activeFolder
+        ? { name: activeFolder.name, instructions: activeFolder.instructions }
+        : null,
+    },
   );
 
   const start = Date.now();

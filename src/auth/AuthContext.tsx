@@ -18,6 +18,17 @@ export interface UserProfile {
   response_style: 'equilibrado' | 'tecnico' | 'conciso';
 }
 
+export interface UserAiPreferences {
+  avatarText: string;
+  accentColor: string;
+  aboutUser: string;
+  customInstructions: string;
+  tone: 'natural' | 'profesional' | 'cercano' | 'didactico';
+  responseLength: 'breve' | 'media' | 'detallada';
+  language: 'auto' | 'es' | 'en' | 'pt';
+  useCustomPreferences: boolean;
+}
+
 export type UserRole = 'USER' | 'API_USER' | 'ADMIN';
 
 export interface ApiAccessSummary {
@@ -39,6 +50,7 @@ interface AuthContextValue {
   session: Session | null;
   accessToken: string | null;
   profile: UserProfile | null;
+  preferences: UserAiPreferences | null;
   role: UserRole | null;
   isAdmin: boolean;
   hasApiAccess: boolean;
@@ -58,6 +70,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [supabase, setSupabase] = useState<SupabaseClient | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [preferences, setPreferences] = useState<UserAiPreferences | null>(null);
   const [role, setRole] = useState<UserRole | null>(null);
   const [apiAccess, setApiAccess] = useState<ApiAccessSummary | null>(null);
 
@@ -65,12 +78,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const data = await apiRequest<{
         profile: UserProfile;
+        preferences?: UserAiPreferences | null;
         role: UserRole;
         apiAccess?: ApiAccessSummary | null;
       }>('/api/profile', {
         token,
       });
       setProfile(data.profile);
+      setPreferences(data.preferences ?? null);
       // El rol SIEMPRE proviene de la verificación del servidor contra PostgreSQL
       setRole(
         data.role === 'ADMIN' ? 'ADMIN' : data.role === 'API_USER' ? 'API_USER' : 'USER',
@@ -78,6 +93,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setApiAccess(data.apiAccess ?? null);
     } catch {
       setProfile(null);
+      setPreferences(null);
       setRole(null);
       setApiAccess(null);
     }
@@ -191,6 +207,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     setSession(null);
     setProfile(null);
+    setPreferences(null);
     setRole(null);
     setApiAccess(null);
   }, [supabase]);
@@ -230,6 +247,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         session,
         accessToken: session?.access_token ?? null,
         profile,
+        preferences,
         role,
         isAdmin: role === 'ADMIN',
         hasApiAccess: role === 'API_USER' || role === 'ADMIN',

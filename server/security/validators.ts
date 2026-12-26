@@ -18,6 +18,7 @@ export const thinkingLevelSchema = z.enum(['minimal', 'low', 'medium', 'high']);
 
 export const publicChatRequestSchema = z.object({
   conversationId: z.string().uuid().optional().nullable(),
+  folderId: z.string().uuid().optional().nullable(),
   agentId: z.string().uuid().optional().nullable(),
   modelId: z.string().min(1).max(120).optional(),
   message: z.string().max(16000),
@@ -66,6 +67,14 @@ export const profileUpdateSchema = z.object({
   display_name: z.string().trim().min(1).max(80).optional(),
   preferred_model_id: z.string().trim().max(120).optional().nullable(),
   response_style: z.enum(['equilibrado', 'tecnico', 'conciso']).optional(),
+  avatarText: z.string().trim().max(6).optional(),
+  accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  aboutUser: z.string().max(1200).optional(),
+  customInstructions: z.string().max(2400).optional(),
+  tone: z.enum(['natural', 'profesional', 'cercano', 'didactico']).optional(),
+  responseLength: z.enum(['breve', 'media', 'detallada']).optional(),
+  language: z.enum(['auto', 'es', 'en', 'pt']).optional(),
+  useCustomPreferences: z.boolean().optional(),
 });
 
 export const projectCreateSchema = z.object({
@@ -218,4 +227,122 @@ export const developerApiKeyCreateSchema = z.object({
     .array(z.enum(['chat:write', 'models:read', 'usage:read']))
     .min(1, 'Selecciona al menos un permiso.'),
   rate_limit_per_min: z.number().int().min(1).max(1000).optional(),
+});
+
+// --- Carpetas / proyectos personales de usuario ---
+export const userFolderCreateSchema = z.object({
+  name: z.string().trim().min(1, 'El nombre es obligatorio.').max(60),
+  description: z.string().trim().max(300).optional().default(''),
+  color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional().default('#E53935'),
+  instructions: z.string().max(3000).optional().default(''),
+  defaultModelId: z.string().trim().max(120).optional().nullable(),
+});
+
+export const userFolderUpdateSchema = userFolderCreateSchema.partial();
+
+export const conversationUpdateSchema = z.object({
+  title: z.string().trim().min(1).max(120).optional(),
+  folderId: z.string().uuid().nullable().optional(),
+});
+
+export const messageEditSchema = z.object({
+  content: z.string().trim().min(1, 'El mensaje no puede estar vacío.').max(16000),
+});
+
+// --- Contenido editable del sitio (CMS Admin) ---
+const safeUrlSchema = z
+  .string()
+  .trim()
+  .max(500)
+  .refine(
+    (val) => {
+      if (!val) return true;
+      try {
+        const u = new URL(val);
+        return u.protocol === 'https:' || u.protocol === 'http:';
+      } catch {
+        return false;
+      }
+    },
+    { message: 'Solo se permiten URLs válidas con http:// o https://' },
+  );
+
+export const siteContentUpdateSchema = z.object({
+  brand: z.object({
+    name: z.string().trim().min(1).max(80),
+    organization: z.string().trim().min(1).max(80),
+    heroEyebrow: z.string().trim().max(120),
+    heroTitle: z.string().trim().min(1).max(200),
+    heroSubtitle: z.string().trim().max(600),
+    mission: z.string().trim().max(1200),
+    vision: z.string().trim().max(1200),
+    aboutBody: z.string().trim().max(4000),
+    contactEmail: z.string().trim().max(120),
+    websiteLabel: z.string().trim().max(120),
+    metrics: z
+      .array(
+        z.object({
+          id: z.string().min(1).max(64),
+          label: z.string().trim().min(1).max(80),
+          value: z.string().trim().min(1).max(60),
+          detail: z.string().trim().max(160),
+        }),
+      )
+      .max(8),
+    values: z
+      .array(
+        z.object({
+          id: z.string().min(1).max(64),
+          title: z.string().trim().min(1).max(100),
+          description: z.string().trim().max(400),
+        }),
+      )
+      .max(8),
+  }),
+  families: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(64),
+        name: z.string().trim().min(1).max(100),
+        tagline: z.string().trim().max(200),
+        description: z.string().trim().max(800),
+        status: z.enum(['active', 'beta', 'roadmap']),
+        strengths: z.array(z.string().trim().min(1).max(80)).max(8),
+        recommendedFor: z.string().trim().max(240),
+        contextWindow: z.string().trim().max(60),
+      }),
+    )
+    .max(16),
+  posts: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(64),
+        slug: z.string().trim().min(1).max(120),
+        title: z.string().trim().min(1).max(180),
+        category: z.enum(['Avances', 'Blog', 'Novedades']),
+        excerpt: z.string().trim().max(400),
+        content: z.string().trim().max(16000),
+        author: z.string().trim().max(80),
+        publishedAt: z.string().trim().max(40),
+        readTime: z.string().trim().max(30),
+        featured: z.boolean(),
+        published: z.boolean(),
+        coverImage: safeUrlSchema.optional(),
+      }),
+    )
+    .max(60),
+  terms: z.object({
+    title: z.string().trim().min(1).max(160),
+    lastUpdated: z.string().trim().max(40),
+    intro: z.string().trim().max(1000),
+    sections: z
+      .array(
+        z.object({
+          id: z.string().min(1).max(64),
+          title: z.string().trim().min(1).max(140),
+          body: z.string().trim().max(6000),
+        }),
+      )
+      .max(24),
+  }),
 });

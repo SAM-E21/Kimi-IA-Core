@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { requireAdmin, requireAuth } from '../auth/middleware.ts';
 import { getEnv, getServiceStatus } from '../config/env.ts';
+import { loadSiteContent, saveSiteContent } from '../config/siteContent.ts';
 import { getSupabaseAdmin } from '../db/supabase.ts';
 import { listAdaptersStatus } from '../providers/registry.ts';
 import { recordAdminAudit } from '../security/auditLogger.ts';
@@ -13,6 +14,7 @@ import {
   projectCreateSchema,
   providerUpdateSchema,
   roleUpdateSchema,
+  siteContentUpdateSchema,
   systemSettingUpdateSchema,
 } from '../security/validators.ts';
 import {
@@ -963,4 +965,50 @@ adminRouter.get('/security-summary', async (_req, res) => {
       },
     },
   });
+});
+
+// --- CMS: Contenido editable del sitio público (Sobre nosotros, familias, blog y términos) ---
+adminRouter.get('/site-content', async (_req, res) => {
+  try {
+    const content = await loadSiteContent();
+    res.json({ content });
+  } catch {
+    res.status(500).json({
+      error: { code: 'db_error', message: 'Error al cargar el contenido del sitio.' },
+    });
+  }
+});
+
+adminRouter.put('/site-content', async (req, res) => {
+  const parsed = siteContentUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: {
+        code: 'invalid_request',
+        message: parsed.error.issues[0]?.message ?? 'Datos del sitio inválidos.',
+      },
+    });
+    return;
+  }
+
+  try {
+    const saved = await saveSiteContent(parsed.data, req.auth!.userId);
+    await recordAdminAudit({
+      actorUserId: req.auth!.userId,
+      actorEmail: req.auth!.email,
+      action: 'site_content.update',
+      targetType: 'system_settings',
+      targetId: 'site_content_v1',
+      metadata: {
+        familiesCount: saved.families.length,
+        postsCount: saved.posts.length,
+        publishedPostsCount: saved.posts.filter((p) => p.published).length,
+      },
+    });
+    res.json({ content: saved });
+  } catch {
+    res.status(500).json({
+      error: { code: 'db_error', message: 'No se pudo guardar el contenido del sitio.' },
+    });
+  }
 });

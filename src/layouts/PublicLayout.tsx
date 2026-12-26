@@ -1,9 +1,9 @@
-import { Bot, KeyRound, LogOut, MessageSquare, Shield, User } from 'lucide-react';
+import { Bot, Info, KeyRound, LogOut, MessageSquare, Shield, User } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { useAuth } from '../auth/AuthContext';
 import { KimiLogo } from '../components/ui/KimiLogo';
 
-export type PublicRoute = 'chat' | 'agents' | 'api' | 'account';
+export type PublicRoute = 'chat' | 'agents' | 'info' | 'api' | 'account';
 
 interface PublicLayoutProps {
   activeRoute: PublicRoute;
@@ -67,6 +67,19 @@ export function PublicLayout({
           >
             <Bot className="w-4 h-4" />
             <span>Agentes</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('info')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeRoute === 'info'
+                ? 'bg-[#1A1A1A] text-[#F5F5F5]'
+                : 'text-[#A3A3A3] hover:text-[#F5F5F5]'
+            }`}
+          >
+            <Info className="w-4 h-4" />
+            <span>Info</span>
           </button>
 
           {session && hasApiAccess && (

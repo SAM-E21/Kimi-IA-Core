@@ -12,20 +12,34 @@ import { AdminApiUsersPage } from './pages/admin/AdminApiUsersPage';
 import { AdminChatPage } from './pages/admin/AdminChatPage';
 import { AdminDashboardPage } from './pages/admin/AdminDashboardPage';
 import { AdminInfrastructurePage } from './pages/admin/AdminInfrastructurePage';
+import { AdminSiteContentPage } from './pages/admin/AdminSiteContentPage';
 import { AdminUsersSystemPage } from './pages/admin/AdminUsersSystemPage';
 import { AuthPage } from './pages/auth/AuthPage';
 import { DeveloperApiPage } from './pages/developer/DeveloperApiPage';
 import { AccountPage } from './pages/public/AccountPage';
 import { AgentsPage } from './pages/public/AgentsPage';
+import { InfoPortalPage, type InfoTab } from './pages/public/InfoPortalPage';
 import { PublicChatPage, type AgentItem } from './pages/public/PublicChatPage';
 
 type AppArea = 'public' | 'auth' | 'admin';
 
-function resolvePath(): { area: AppArea; publicRoute: PublicRoute } {
+function resolvePath(): { area: AppArea; publicRoute: PublicRoute; infoTab?: InfoTab } {
   const path = window.location.pathname.toLowerCase();
   if (path.startsWith('/admin')) return { area: 'admin', publicRoute: 'chat' };
   if (path.startsWith('/auth') || path.startsWith('/login')) return { area: 'auth', publicRoute: 'chat' };
   if (path.startsWith('/agents')) return { area: 'public', publicRoute: 'agents' };
+  if (path.startsWith('/modelos') || path.startsWith('/models')) {
+    return { area: 'public', publicRoute: 'info', infoTab: 'models' };
+  }
+  if (path.startsWith('/blog') || path.startsWith('/novedades') || path.startsWith('/avances')) {
+    return { area: 'public', publicRoute: 'info', infoTab: 'blog' };
+  }
+  if (path.startsWith('/terminos') || path.startsWith('/terms') || path.startsWith('/privacidad')) {
+    return { area: 'public', publicRoute: 'info', infoTab: 'terms' };
+  }
+  if (path.startsWith('/info') || path.startsWith('/about') || path.startsWith('/sobre-nosotros')) {
+    return { area: 'public', publicRoute: 'info', infoTab: 'about' };
+  }
   if (path.startsWith('/developer') || path.startsWith('/api-portal')) {
     return { area: 'public', publicRoute: 'api' };
   }
@@ -40,6 +54,7 @@ function KimiCoreShell() {
   const initial = resolvePath();
   const [area, setArea] = useState<AppArea>(initial.area);
   const [publicRoute, setPublicRoute] = useState<PublicRoute>(initial.publicRoute);
+  const [infoTab, setInfoTab] = useState<InfoTab>(initial.infoTab ?? 'about');
   const [adminSection, setAdminSection] = useState<AdminSection>('dashboard');
 
   const [localAgents, setLocalAgents] = useLocalStorage<AgentItem[]>('kimi_local_agents_v1', []);
@@ -59,6 +74,7 @@ function KimiCoreShell() {
       const next = resolvePath();
       setArea(next.area);
       setPublicRoute(next.publicRoute);
+      if (next.infoTab) setInfoTab(next.infoTab);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -133,6 +149,10 @@ function KimiCoreShell() {
               <AdminApiUsersPage onNotify={pushToast} />
             )}
 
+            {adminSection === 'site-content' && (
+              <AdminSiteContentPage onNotify={pushToast} />
+            )}
+
             {(adminSection === 'users' ||
               adminSection === 'roles' ||
               adminSection === 'accounts' ||
@@ -158,9 +178,11 @@ function KimiCoreShell() {
           const pathMap: Record<PublicRoute, string> = {
             chat: '/',
             agents: '/agents',
+            info: '/info',
             api: '/developer',
             account: '/account',
           };
+          if (route === 'info') setInfoTab('about');
           navigate(pathMap[route], 'public', route);
         }}
         onOpenAuth={() => navigate('/auth', 'auth')}
@@ -186,6 +208,25 @@ function KimiCoreShell() {
               navigate('/', 'public', 'chat');
             }}
             onNotify={pushToast}
+          />
+        )}
+
+        {publicRoute === 'info' && (
+          <InfoPortalPage
+            initialTab={infoTab}
+            onTabChange={(nextTab) => {
+              setInfoTab(nextTab);
+              const tabPaths: Record<InfoTab, string> = {
+                about: '/info',
+                models: '/modelos',
+                blog: '/blog',
+                terms: '/terminos',
+              };
+              if (window.location.pathname !== tabPaths[nextTab]) {
+                window.history.pushState({}, '', tabPaths[nextTab]);
+              }
+            }}
+            onStartChat={() => navigate('/', 'public', 'chat')}
           />
         )}
 
