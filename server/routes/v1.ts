@@ -3,6 +3,7 @@ import { requireApiKey } from '../auth/middleware.ts';
 import { getSupabaseAdmin } from '../db/supabase.ts';
 import { resolveModelRoute } from '../providers/registry.ts';
 import { recordUsageLog } from '../security/auditLogger.ts';
+import { listEnabledCustomModels } from '../security/customProviders.ts';
 import { buildSafeSystemInstruction } from '../security/promptGuard.ts';
 import { v1AgentChatSchema, v1ChatCompletionsSchema } from '../security/validators.ts';
 
@@ -12,29 +13,53 @@ export const v1Router = Router();
  * GET /v1/models
  * Scope requerido: models:read
  */
-v1Router.get('/models', requireApiKey('models:read'), async (_req, res) => {
+v1Router.get('/models', requireApiKey('models:read'), async (req, res) => {
   const supabase = getSupabaseAdmin()!;
-  const { data, error } = await supabase
-    .from('models')
-    .select('api_id, name, origin, category, context_window, status, is_enabled')
-    .eq('is_enabled', true);
+  const [dbRes, customModels] = await Promise.all([
+    supabase
+      .from('models')
+      .select('id, api_id, name, origin, category, context_window, status, is_enabled')
+      .eq('is_enabled', true),
+    listEnabledCustomModels(false),
+  ]);
 
-  if (error) {
+  if (dbRes.error) {
     res.status(500).json({ error: { code: 'db_error', message: 'Error al listar modelos.' } });
     return;
   }
 
+  const allowed = req.apiKey!.allowedModels;
+  const isAllowed = (id: string, apiId: string) =>
+    allowed.length === 0 || allowed.includes(id) || allowed.includes(apiId);
+
+  const combined = [
+    ...(dbRes.data ?? [])
+      .filter((m) => isAllowed(m.id, m.api_id))
+      .map((m) => ({
+        id: m.api_id,
+        object: 'model',
+        name: m.name,
+        origin: m.origin,
+        category: m.category,
+        context_window: m.context_window,
+        status: m.status,
+      })),
+    ...customModels
+      .filter((m) => isAllowed(m.id, m.api_id))
+      .map((m) => ({
+        id: m.api_id,
+        object: 'model',
+        name: m.name,
+        origin: 'external',
+        category: m.category,
+        context_window: m.context_window,
+        status: m.status,
+      })),
+  ];
+
   res.json({
     object: 'list',
-    data: (data ?? []).map((m) => ({
-      id: m.api_id,
-      object: 'model',
-      name: m.name,
-      origin: m.origin,
-      category: m.category,
-      context_window: m.context_window,
-      status: m.status,
-    })),
+    data: combined,
   });
 });
 

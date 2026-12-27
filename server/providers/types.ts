@@ -1,4 +1,4 @@
-export type ProviderId = 'gemini' | 'openai' | 'kimi';
+export type ProviderId = 'gemini' | 'openai' | 'kimi' | (string & {});
 
 export type AttachmentKind = 'image' | 'document' | 'audio' | 'video' | 'text';
 

@@ -10,6 +10,9 @@ import {
   apiKeyCreateSchema,
   apiUserGrantUpdateSchema,
   bootstrapAdminSchema,
+  customProviderCreateSchema,
+  customProviderDiscoverSchema,
+  customProviderUpdateSchema,
   modelUpdateSchema,
   projectCreateSchema,
   providerUpdateSchema,
@@ -23,6 +26,24 @@ import {
   loadApiUserGrants,
   saveApiUserGrant,
 } from '../security/apiAccess.ts';
+import {
+  assertSafeProviderBaseUrl,
+  clearCustomDefaultModel,
+  decryptProviderSecret,
+  discoverProviderModels,
+  encryptProviderSecret,
+  listAdminCustomModels,
+  listAdminCustomProviders,
+  listEnabledCustomModels,
+  loadCustomProvidersStore,
+  maskSecret,
+  mergeDetectedModels,
+  sanitizeProviderForAdmin,
+  saveCustomProvidersStore,
+  slugifyProvider,
+  updateCustomModelEntry,
+  type CustomProviderRecord,
+} from '../security/customProviders.ts';
 
 import { adminChatRouter } from './adminChat.ts';
 
@@ -309,15 +330,26 @@ adminRouter.patch('/providers/:id', async (req, res) => {
   res.json({ provider: data });
 });
 
-// --- Modelos ---
+// --- Modelos (integrados + detectados de proveedores personalizados) ---
 adminRouter.get('/models', async (_req, res) => {
   const supabase = getSupabaseAdmin()!;
-  const { data, error } = await supabase.from('models').select('*').order('is_default', { ascending: false });
-  if (error) {
+  const [dbRes, customModels] = await Promise.all([
+    supabase.from('models').select('*').order('is_default', { ascending: false }),
+    listAdminCustomModels(),
+  ]);
+  if (dbRes.error) {
     res.status(500).json({ error: { code: 'db_error', message: 'Error al consultar modelos.' } });
     return;
   }
-  res.json({ models: data ?? [] });
+
+  const hasCustomDefault = customModels.some((m) => m.is_default);
+  const builtIn = (dbRes.data ?? []).map((m) => ({
+    ...m,
+    is_custom: false,
+    is_default: hasCustomDefault ? false : Boolean(m.is_default),
+  }));
+
+  res.json({ models: [...builtIn, ...customModels] });
 });
 
 adminRouter.patch('/models/:id', async (req, res) => {
@@ -328,8 +360,41 @@ adminRouter.patch('/models/:id', async (req, res) => {
   }
 
   const supabase = getSupabaseAdmin()!;
+
+  // Si es un modelo detectado de un proveedor personalizado (prefijo `cp:`)
+  if (req.params.id.startsWith('cp:')) {
+    const updatedCustom = await updateCustomModelEntry(
+      req.params.id,
+      parsed.data,
+      req.auth!.userId,
+    );
+    if (!updatedCustom) {
+      res.status(404).json({ error: { code: 'not_found', message: 'Modelo personalizado no encontrado.' } });
+      return;
+    }
+
+    if (parsed.data.is_default) {
+      await supabase.from('models').update({ is_default: false }).neq('id', '__none__');
+    }
+
+    await recordAdminAudit({
+      actorUserId: req.auth!.userId,
+      actorEmail: req.auth!.email,
+      action: 'update_custom_model',
+      targetType: 'custom_models',
+      targetId: req.params.id,
+      metadata: parsed.data,
+    });
+
+    res.json({ model: updatedCustom });
+    return;
+  }
+
   if (parsed.data.is_default) {
-    await supabase.from('models').update({ is_default: false }).neq('id', req.params.id);
+    await Promise.all([
+      supabase.from('models').update({ is_default: false }).neq('id', req.params.id),
+      clearCustomDefaultModel(req.auth!.userId),
+    ]);
   }
 
   const { data, error } = await supabase
@@ -674,7 +739,16 @@ adminRouter.get('/api-users', async (_req, res) => {
     }),
   );
 
-  let models = (modelsRes.data ?? []).filter((m) => m.status !== 'roadmap');
+  const customPublic = await listEnabledCustomModels(true);
+  let models = [
+    ...(modelsRes.data ?? []).filter((m) => m.status !== 'roadmap'),
+    ...customPublic.map((m) => ({
+      id: m.id,
+      api_id: m.api_id,
+      name: `${m.name} (${m.provider_name})`,
+      status: m.status,
+    })),
+  ];
   if (models.length === 0) {
     models = [
       { id: 'kimi-core-general', api_id: 'core/general', name: 'Kimi Core General', status: 'available' },
@@ -1012,3 +1086,340 @@ adminRouter.put('/site-content', async (req, res) => {
     });
   }
 });
+
+// --- Proveedores personalizados con autodetección de modelos ---
+adminRouter.get('/custom-providers', async (_req, res) => {
+  try {
+    const providers = await listAdminCustomProviders();
+    res.json({ providers });
+  } catch (err) {
+    res.status(500).json({
+      error: {
+        code: 'db_error',
+        message: err instanceof Error ? err.message : 'Error al consultar proveedores personalizados.',
+      },
+    });
+  }
+});
+
+adminRouter.post('/custom-providers/discover', async (req, res) => {
+  const parsed = customProviderDiscoverSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: {
+        code: 'invalid_request',
+        message: parsed.error.issues[0]?.message ?? 'Datos de conexión inválidos.',
+      },
+    });
+    return;
+  }
+
+  let keyToUse = parsed.data.apiKey?.trim() ?? '';
+  if (!keyToUse && parsed.data.providerId) {
+    const store = await loadCustomProvidersStore(true);
+    const existing = store.providers.find((p) => p.id === parsed.data.providerId);
+    if (existing) {
+      keyToUse = decryptProviderSecret(existing.encryptedApiKey);
+    }
+  }
+
+  if (!keyToUse) {
+    res.status(400).json({
+      error: { code: 'missing_key', message: 'Debes indicar la API Key para detectar modelos.' },
+    });
+    return;
+  }
+
+  try {
+    const result = await discoverProviderModels(
+      parsed.data.protocol,
+      parsed.data.baseUrl,
+      keyToUse,
+    );
+    res.json({
+      baseUrl: result.safeBaseUrl,
+      count: result.models.length,
+      models: result.models.slice(0, 60),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: {
+        code: 'discovery_failed',
+        message: err instanceof Error ? err.message : 'No se pudieron detectar modelos.',
+      },
+    });
+  }
+});
+
+adminRouter.post('/custom-providers', async (req, res) => {
+  const parsed = customProviderCreateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: {
+        code: 'invalid_request',
+        message: parsed.error.issues[0]?.message ?? 'Datos del proveedor inválidos.',
+      },
+    });
+    return;
+  }
+
+  try {
+    const safeBaseUrl = await assertSafeProviderBaseUrl(parsed.data.baseUrl);
+    const store = await loadCustomProvidersStore(true);
+    const baseSlug = slugifyProvider(parsed.data.name);
+    let slug = baseSlug;
+    let counter = 2;
+    while (store.providers.some((p) => p.slug === slug)) {
+      slug = `${baseSlug}-${counter++}`;
+    }
+
+    const now = new Date().toISOString();
+    const record: CustomProviderRecord = {
+      id: `custom_${slug}`,
+      name: parsed.data.name,
+      slug,
+      protocol: parsed.data.protocol,
+      baseUrl: safeBaseUrl,
+      description: parsed.data.description,
+      encryptedApiKey: encryptProviderSecret(parsed.data.apiKey),
+      apiKeyMasked: maskSecret(parsed.data.apiKey),
+      isEnabled: parsed.data.isEnabled,
+      autoSyncOnSave: parsed.data.autoSync,
+      lastSyncAt: null,
+      lastError: null,
+      detectedModels: [],
+      createdAt: now,
+      updatedAt: now,
+      createdBy: req.auth!.userId,
+    };
+
+    if (parsed.data.autoSync) {
+      try {
+        const discovered = await discoverProviderModels(
+          record.protocol,
+          record.baseUrl,
+          parsed.data.apiKey,
+        );
+        record.detectedModels = mergeDetectedModels(record, [], discovered.models);
+        record.lastSyncAt = now;
+        record.lastError = null;
+      } catch (err) {
+        record.lastError = err instanceof Error ? err.message : 'No se pudieron detectar modelos.';
+      }
+    }
+
+    await saveCustomProvidersStore([...store.providers, record], req.auth!.userId);
+
+    await recordAdminAudit({
+      actorUserId: req.auth!.userId,
+      actorEmail: req.auth!.email,
+      action: 'custom_provider.create',
+      targetType: 'custom_providers',
+      targetId: record.id,
+      metadata: {
+        name: record.name,
+        protocol: record.protocol,
+        baseUrl: record.baseUrl,
+        detectedCount: record.detectedModels.length,
+        syncError: Boolean(record.lastError),
+      },
+    });
+
+    res.status(201).json({
+      provider: sanitizeProviderForAdmin(record),
+      detectedCount: record.detectedModels.length,
+      syncError: record.lastError,
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: {
+        code: 'invalid_provider',
+        message: err instanceof Error ? err.message : 'No se pudo registrar el proveedor.',
+      },
+    });
+  }
+});
+
+adminRouter.patch('/custom-providers/:id', async (req, res) => {
+  const parsed = customProviderUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: {
+        code: 'invalid_request',
+        message: parsed.error.issues[0]?.message ?? 'Datos inválidos.',
+      },
+    });
+    return;
+  }
+
+  try {
+    const store = await loadCustomProvidersStore(true);
+    const idx = store.providers.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: { code: 'not_found', message: 'Proveedor personalizado no encontrado.' } });
+      return;
+    }
+
+    const current = store.providers[idx];
+    const nextBaseUrl = parsed.data.baseUrl
+      ? await assertSafeProviderBaseUrl(parsed.data.baseUrl)
+      : current.baseUrl;
+    const nextProtocol = parsed.data.protocol ?? current.protocol;
+    const nextApiKey = parsed.data.apiKey?.trim();
+
+    const updated: CustomProviderRecord = {
+      ...current,
+      name: parsed.data.name ?? current.name,
+      protocol: nextProtocol,
+      baseUrl: nextBaseUrl,
+      description: parsed.data.description ?? current.description,
+      isEnabled: parsed.data.isEnabled ?? current.isEnabled,
+      encryptedApiKey: nextApiKey ? encryptProviderSecret(nextApiKey) : current.encryptedApiKey,
+      apiKeyMasked: nextApiKey ? maskSecret(nextApiKey) : current.apiKeyMasked,
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (parsed.data.autoSync) {
+      try {
+        const keyForSync = nextApiKey || decryptProviderSecret(updated.encryptedApiKey);
+        const discovered = await discoverProviderModels(updated.protocol, updated.baseUrl, keyForSync);
+        updated.detectedModels = mergeDetectedModels(updated, updated.detectedModels, discovered.models);
+        updated.lastSyncAt = new Date().toISOString();
+        updated.lastError = null;
+      } catch (err) {
+        updated.lastError = err instanceof Error ? err.message : 'Error al sincronizar modelos.';
+      }
+    }
+
+    const nextList = [...store.providers];
+    nextList[idx] = updated;
+    await saveCustomProvidersStore(nextList, req.auth!.userId);
+
+    await recordAdminAudit({
+      actorUserId: req.auth!.userId,
+      actorEmail: req.auth!.email,
+      action: 'custom_provider.update',
+      targetType: 'custom_providers',
+      targetId: updated.id,
+      metadata: {
+        name: updated.name,
+        protocol: updated.protocol,
+        baseUrl: updated.baseUrl,
+        isEnabled: updated.isEnabled,
+        rotatedApiKey: Boolean(nextApiKey),
+        detectedCount: updated.detectedModels.length,
+      },
+    });
+
+    res.json({
+      provider: sanitizeProviderForAdmin(updated),
+      syncError: updated.lastError,
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: {
+        code: 'invalid_provider',
+        message: err instanceof Error ? err.message : 'No se pudo actualizar el proveedor.',
+      },
+    });
+  }
+});
+
+adminRouter.post('/custom-providers/:id/sync', async (req, res) => {
+  try {
+    const store = await loadCustomProvidersStore(true);
+    const idx = store.providers.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: { code: 'not_found', message: 'Proveedor personalizado no encontrado.' } });
+      return;
+    }
+
+    const current = store.providers[idx];
+    const apiKey = decryptProviderSecret(current.encryptedApiKey);
+
+    try {
+      const discovered = await discoverProviderModels(current.protocol, current.baseUrl, apiKey);
+      const merged = mergeDetectedModels(current, current.detectedModels, discovered.models);
+      const updated: CustomProviderRecord = {
+        ...current,
+        baseUrl: discovered.safeBaseUrl,
+        detectedModels: merged,
+        lastSyncAt: new Date().toISOString(),
+        lastError: null,
+        updatedAt: new Date().toISOString(),
+      };
+      const nextList = [...store.providers];
+      nextList[idx] = updated;
+      await saveCustomProvidersStore(nextList, req.auth!.userId);
+
+      await recordAdminAudit({
+        actorUserId: req.auth!.userId,
+        actorEmail: req.auth!.email,
+        action: 'custom_provider.sync',
+        targetType: 'custom_providers',
+        targetId: updated.id,
+        metadata: { detectedCount: merged.length },
+      });
+
+      res.json({
+        provider: sanitizeProviderForAdmin(updated),
+        detectedCount: merged.length,
+      });
+    } catch (syncErr) {
+      const msg = syncErr instanceof Error ? syncErr.message : 'No se pudieron detectar modelos.';
+      const updated: CustomProviderRecord = {
+        ...current,
+        lastError: msg,
+        updatedAt: new Date().toISOString(),
+      };
+      const nextList = [...store.providers];
+      nextList[idx] = updated;
+      await saveCustomProvidersStore(nextList, req.auth!.userId);
+
+      res.status(502).json({
+        error: { code: 'sync_failed', message: msg },
+        provider: sanitizeProviderForAdmin(updated),
+      });
+    }
+  } catch (err) {
+    res.status(500).json({
+      error: {
+        code: 'server_error',
+        message: err instanceof Error ? err.message : 'Error al sincronizar el proveedor.',
+      },
+    });
+  }
+});
+
+adminRouter.delete('/custom-providers/:id', async (req, res) => {
+  try {
+    const store = await loadCustomProvidersStore(true);
+    const target = store.providers.find((p) => p.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: { code: 'not_found', message: 'Proveedor personalizado no encontrado.' } });
+      return;
+    }
+
+    const nextList = store.providers.filter((p) => p.id !== req.params.id);
+    await saveCustomProvidersStore(nextList, req.auth!.userId);
+
+    await recordAdminAudit({
+      actorUserId: req.auth!.userId,
+      actorEmail: req.auth!.email,
+      action: 'custom_provider.delete',
+      targetType: 'custom_providers',
+      targetId: target.id,
+      metadata: { name: target.name, removedModels: target.detectedModels.length },
+    });
+
+    res.json({ deleted: true, id: target.id });
+  } catch (err) {
+    res.status(500).json({
+      error: {
+        code: 'db_error',
+        message: err instanceof Error ? err.message : 'No se pudo eliminar el proveedor.',
+      },
+    });
+  }
+});
+

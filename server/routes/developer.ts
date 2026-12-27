@@ -9,6 +9,7 @@ import {
   type ApiUserGrant,
 } from '../security/apiAccess.ts';
 import { generateSecureApiKey } from '../security/crypto.ts';
+import { listEnabledCustomModels } from '../security/customProviders.ts';
 import {
   developerApiKeyCreateSchema,
   developerProjectCreateSchema,
@@ -61,7 +62,7 @@ developerRouter.get('/overview', async (req, res) => {
   const userId = req.auth!.userId;
   const limits = buildEffectiveLimits(userId, req.auth!.role, req.auth!.apiGrant);
 
-  const [usage, modelsRes] = await Promise.all([
+  const [usage, modelsRes, customPublic] = await Promise.all([
     getOwnerUsageWindow(userId),
     supabase
       .from('models')
@@ -69,9 +70,20 @@ developerRouter.get('/overview', async (req, res) => {
       .eq('is_enabled', true)
       .eq('is_public', true)
       .order('is_default', { ascending: false }),
+    listEnabledCustomModels(true),
   ]);
 
-  let models = (modelsRes.data ?? []).filter((m) => m.status !== 'roadmap');
+  let models = [
+    ...(modelsRes.data ?? []).filter((m) => m.status !== 'roadmap'),
+    ...customPublic.map((m) => ({
+      id: m.id,
+      api_id: m.api_id,
+      name: `${m.name} (${m.provider_name})`,
+      category: m.category,
+      context_window: m.context_window,
+      status: m.status,
+    })),
+  ];
   if (models.length === 0) {
     models = [
       {

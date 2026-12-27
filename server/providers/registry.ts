@@ -1,11 +1,13 @@
 import { getEnv } from '../config/env.ts';
 import { getSupabaseAdmin } from '../db/supabase.ts';
+import { findCustomModelRoute } from '../security/customProviders.ts';
+import { CustomProviderAdapter } from './customAdapter.ts';
 import { GeminiProviderAdapter } from './geminiAdapter.ts';
 import { KimiClusterAdapter } from './kimiAdapter.ts';
 import { OpenAIProviderAdapter } from './openaiAdapter.ts';
 import type { IAIProviderAdapter, ProviderId } from './types.ts';
 
-const ADAPTERS: Record<ProviderId, IAIProviderAdapter> = {
+const ADAPTERS: Record<string, IAIProviderAdapter> = {
   gemini: new GeminiProviderAdapter(),
   openai: new OpenAIProviderAdapter(),
   kimi: new KimiClusterAdapter(),
@@ -19,12 +21,12 @@ export interface ResolvedModelRoute {
   providerId: ProviderId;
 }
 
-export function getProviderAdapter(id: ProviderId): IAIProviderAdapter {
+export function getProviderAdapter(id: ProviderId): IAIProviderAdapter | undefined {
   return ADAPTERS[id];
 }
 
 export function listAdaptersStatus() {
-  return (Object.keys(ADAPTERS) as ProviderId[]).map((id) => ({
+  return Object.keys(ADAPTERS).map((id) => ({
     id,
     name: ADAPTERS[id].name,
     configured: ADAPTERS[id].isConfigured(),
@@ -32,13 +34,32 @@ export function listAdaptersStatus() {
 }
 
 /**
- * Resuelve un alias de modelo lógico (ej. `kimi-core-general` o `core/general`)
- * al adaptador y nombre de modelo real del proveedor activo en Supabase o .env.
+ * Resuelve un alias de modelo lógico (ej. `kimi-core-general`, `core/general` o `cp:groq:...`)
+ * al adaptador y nombre de modelo real del proveedor activo (integrado o personalizado).
  */
 export async function resolveModelRoute(requestedModelId?: string | null): Promise<ResolvedModelRoute> {
   const env = getEnv();
   const supabase = getSupabaseAdmin();
 
+  // 1. Proveedores personalizados (si el modelo solicitado coincide o si un modelo personalizado es default global)
+  const customMatch = await findCustomModelRoute(requestedModelId);
+  if (customMatch) {
+    return {
+      adapter: new CustomProviderAdapter({
+        id: customMatch.provider.id,
+        name: customMatch.provider.name,
+        protocol: customMatch.provider.protocol,
+        baseUrl: customMatch.provider.baseUrl,
+        apiKey: customMatch.apiKey,
+      }),
+      logicalModelId: customMatch.model.id,
+      apiId: customMatch.model.api_id,
+      providerModelName: customMatch.model.provider_model_name,
+      providerId: customMatch.provider.id,
+    };
+  }
+
+  // 2. Modelos integrados registrados en Supabase
   if (supabase) {
     if (requestedModelId) {
       let modelRow = (
@@ -97,7 +118,7 @@ export async function resolveModelRoute(requestedModelId?: string | null): Promi
     }
   }
 
-  // Fallback de entorno si Supabase aún no está configurado
+  // 3. Fallback de entorno si Supabase aún no está configurado
   const fallbackMap: Record<string, { providerId: ProviderId; providerModelName: string }> = {
     'kimi-core-general': { providerId: 'gemini', providerModelName: 'gemini-helium' },
     'core/general': { providerId: 'gemini', providerModelName: 'gemini-helium' },

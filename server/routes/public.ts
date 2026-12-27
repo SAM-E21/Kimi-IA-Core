@@ -4,6 +4,7 @@ import { getEnv, getServiceStatus } from '../config/env.ts';
 import { loadSiteContent } from '../config/siteContent.ts';
 import { getSupabaseAdmin } from '../db/supabase.ts';
 import { listAdaptersStatus, resolveModelRoute } from '../providers/registry.ts';
+import { listEnabledCustomModels } from '../security/customProviders.ts';
 import { recordUsageLog } from '../security/auditLogger.ts';
 import { buildSafeSystemInstruction } from '../security/promptGuard.ts';
 import { createIpRateLimitMiddleware } from '../security/rateLimiter.ts';
@@ -141,6 +142,21 @@ function enrichPublicModel(m: {
  */
 publicRouter.get('/models', async (_req, res) => {
   const supabase = getSupabaseAdmin();
+  const customPublic = await listEnabledCustomModels(true);
+  const formattedCustom = customPublic.map((m) => ({
+    id: m.id,
+    name: m.name,
+    category: m.category,
+    description: m.description,
+    context_window: m.context_window,
+    is_default: m.is_default,
+    status: m.status,
+    supports_images: m.supports_images,
+    supports_files: m.supports_files,
+    capabilities: m.capabilities,
+  }));
+  const hasCustomDefault = formattedCustom.some((m) => m.is_default);
+
   if (supabase) {
     const { data, error } = await supabase
       .from('models')
@@ -150,9 +166,21 @@ publicRouter.get('/models', async (_req, res) => {
       .order('is_default', { ascending: false });
 
     if (!error && data && data.length > 0) {
-      res.json({ models: data.map(enrichPublicModel), source: 'supabase' });
+      const builtIn = data.map((m) => ({
+        ...enrichPublicModel(m),
+        is_default: hasCustomDefault ? false : Boolean(m.is_default),
+      }));
+      const merged = [...builtIn, ...formattedCustom].sort(
+        (a, b) => Number(Boolean(b.is_default)) - Number(Boolean(a.is_default)),
+      );
+      res.json({ models: merged, source: 'supabase' });
       return;
     }
+  }
+
+  if (formattedCustom.length > 0) {
+    res.json({ models: formattedCustom, source: 'custom' });
+    return;
   }
 
   // Catálogo público mínimo cuando Supabase aún no tiene seed cargado

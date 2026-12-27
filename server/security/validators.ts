@@ -346,3 +346,34 @@ export const siteContentUpdateSchema = z.object({
       .max(24),
   }),
 });
+
+// --- Proveedores personalizados (Admin) ---
+export const customProviderProtocolSchema = z.enum(['openai_compatible', 'gemini_compatible']);
+
+export const customProviderDiscoverSchema = z.object({
+  protocol: customProviderProtocolSchema.default('openai_compatible'),
+  baseUrl: z.string().trim().url('Ingresa una URL base válida (https://...).').max(300),
+  apiKey: z.string().trim().min(4, 'Ingresa una API Key válida.').max(500).optional(),
+  providerId: z.string().trim().min(1).max(80).optional(),
+});
+
+export const customProviderCreateSchema = z.object({
+  name: z.string().trim().min(2, 'El nombre es obligatorio.').max(80),
+  protocol: customProviderProtocolSchema.default('openai_compatible'),
+  baseUrl: z.string().trim().url('Ingresa una URL base válida (https://...).').max(300),
+  apiKey: z.string().trim().min(4, 'La API Key es obligatoria.').max(500),
+  description: z.string().trim().max(300).optional().default(''),
+  isEnabled: z.boolean().optional().default(true),
+  autoSync: z.boolean().optional().default(true),
+});
+
+export const customProviderUpdateSchema = z.object({
+  name: z.string().trim().min(2).max(80).optional(),
+  protocol: customProviderProtocolSchema.optional(),
+  baseUrl: z.string().trim().url('Ingresa una URL base válida (https://...).').max(300).optional(),
+  apiKey: z.string().trim().min(4).max(500).optional(),
+  description: z.string().trim().max(300).optional(),
+  isEnabled: z.boolean().optional(),
+  autoSync: z.boolean().optional(),
+});
+
