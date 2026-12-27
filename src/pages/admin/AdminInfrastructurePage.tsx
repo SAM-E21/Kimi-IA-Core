@@ -228,6 +228,7 @@ export function AdminInfrastructurePage({
   const [models, setModels] = useState<ModelRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [updatingModelIds, setUpdatingModelIds] = useState<Set<string>>(() => new Set());
 
   // Filtros en Models
   const [originFilter, setOriginFilter] = useState<'all' | 'custom' | 'external' | 'kimitech'>('all');
@@ -265,9 +266,9 @@ export function AdminInfrastructurePage({
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<CustomProviderRow | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (silent = false) => {
     if (!accessToken) return;
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       const [pRes, cpRes, mRes, sRes] = await Promise.all([
         apiRequest<{ providers: ProviderRow[] }>('/api/admin/providers', { token: accessToken }),
@@ -307,7 +308,7 @@ export function AdminInfrastructurePage({
         'error',
       );
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [accessToken, onNotify]);
 
@@ -451,7 +452,7 @@ export function AdminInfrastructurePage({
         );
       }
       setProviderModalOpen(false);
-      await load();
+      await load(true);
     } catch (err) {
       onNotify(
         'No se pudo guardar el proveedor',
@@ -471,14 +472,14 @@ export function AdminInfrastructurePage({
         `/api/admin/custom-providers/${cp.id}/sync`,
         { method: 'POST', token: accessToken },
       );
-      await load();
+      await load(true);
       onNotify(
         `Modelos sincronizados (${cp.name})`,
         `${res.detectedCount} modelos detectados. Se conservaron tus permisos previos.`,
         'success',
       );
     } catch (err) {
-      await load();
+      await load(true);
       onNotify(
         `Error al sincronizar ${cp.name}`,
         err instanceof Error ? err.message : undefined,
@@ -497,7 +498,7 @@ export function AdminInfrastructurePage({
         token: accessToken,
         body: { isEnabled: !cp.isEnabled },
       });
-      await load();
+      await load(true);
       onNotify(
         cp.isEnabled ? 'Proveedor deshabilitado' : 'Proveedor habilitado',
         cp.name,
@@ -517,7 +518,7 @@ export function AdminInfrastructurePage({
       });
       const removedName = deleteTarget.name;
       setDeleteTarget(null);
-      await load();
+      await load(true);
       onNotify('Proveedor eliminado', `${removedName} y sus modelos fueron retirados.`, 'success');
     } catch (err) {
       onNotify('Error al eliminar', err instanceof Error ? err.message : undefined, 'error');
@@ -532,7 +533,7 @@ export function AdminInfrastructurePage({
         body: { is_active_default: true, is_enabled: true },
         token: accessToken,
       });
-      await load();
+      await load(true);
       onNotify('Proveedor predeterminado actualizado', id, 'success');
     } catch (err) {
       onNotify('Error', err instanceof Error ? err.message : undefined, 'error');
@@ -547,7 +548,7 @@ export function AdminInfrastructurePage({
         body: { is_enabled: !p.is_enabled },
         token: accessToken,
       });
-      await load();
+      await load(true);
       onNotify('Estado de proveedor actualizado', p.name, 'success');
     } catch (err) {
       onNotify('Error', err instanceof Error ? err.message : undefined, 'error');
@@ -555,17 +556,45 @@ export function AdminInfrastructurePage({
   };
 
   const toggleModelFlag = async (model: ModelRow, field: 'is_enabled' | 'is_public' | 'is_default') => {
-    if (!accessToken) return;
+    if (!accessToken || updatingModelIds.has(model.id)) return;
+    setUpdatingModelIds((prev) => {
+      const next = new Set(prev);
+      next.add(model.id);
+      return next;
+    });
+    const nextValue = field === 'is_default' ? true : !model[field];
     try {
-      await apiRequest(`/api/admin/models/${encodeURIComponent(model.id)}`, {
-        method: 'PATCH',
-        body: { [field]: field === 'is_default' ? true : !model[field] },
-        token: accessToken,
-      });
-      await load();
+      const res = await apiRequest<{ model: ModelRow }>(
+        `/api/admin/models/${encodeURIComponent(model.id)}`,
+        {
+          method: 'PATCH',
+          body: { [field]: nextValue },
+          token: accessToken,
+        },
+      );
+
+      // Actualiza únicamente la fila editada en sitio sin recargar ni resetear scroll/filtros
+      setModels((prev) =>
+        prev.map((m) => {
+          if (m.id === model.id) {
+            return { ...m, ...res.model };
+          }
+          if (field === 'is_default') {
+            return { ...m, is_default: false };
+          }
+          return m;
+        }),
+      );
+
       onNotify('Modelo actualizado', model.name, 'success');
     } catch (err) {
       onNotify('Error', err instanceof Error ? err.message : undefined, 'error');
+    } finally {
+      setUpdatingModelIds((prev) => {
+        const next = new Set(prev);
+        next.delete(model.id);
+        return next;
+      });
     }
   };
 
@@ -654,7 +683,7 @@ export function AdminInfrastructurePage({
                 variant="secondary"
                 size="sm"
                 icon={<RefreshCw className="w-3.5 h-3.5" />}
-                onClick={load}
+                onClick={() => void load(false)}
                 disabled={loading}
               >
                 Verificar
@@ -1340,17 +1369,23 @@ export function AdminInfrastructurePage({
 
   // mode === 'models'
   const customModelsCount = models.filter((m) => m.is_custom).length;
+  const publicModelsCount = models.filter((m) => m.is_public).length;
 
   return (
     <div className="h-full overflow-y-auto px-4 sm:px-6 lg:px-8 py-7">
       <div className="max-w-6xl mx-auto space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
-            <h2 className="font-display text-2xl font-semibold text-[#F5F5F5] tracking-tight">
-              Models
-            </h2>
+            <div className="flex items-center gap-3">
+              <h2 className="font-display text-2xl font-semibold text-[#F5F5F5] tracking-tight">
+                Models
+              </h2>
+              <span className="text-xs font-mono text-[#A3A3A3] tabular-nums">
+                {publicModelsCount} públicos
+              </span>
+            </div>
             <p className="mt-1 text-sm text-[#A3A3A3]">
-              Catálogo unificado del sistema y de tus proveedores personalizados. Habilita, publica o elige tu modelo predeterminado.
+              Catálogo unificado sin límite de modelos públicos. Habilita, publica o elige tu modelo predeterminado.
             </p>
           </div>
           <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#151515] border border-[#242424] w-fit overflow-x-auto max-w-full">
@@ -1436,8 +1471,12 @@ export function AdminInfrastructurePage({
                     typeof m.supports_images === 'boolean'
                       ? m.supports_images
                       : m.provider_id === 'gemini' && m.status !== 'roadmap';
+                  const isBusy = updatingModelIds.has(m.id);
                   return (
-                    <tr key={m.id} className="hover:bg-[#191919]">
+                    <tr
+                      key={m.id}
+                      className={`hover:bg-[#191919] transition-opacity ${isBusy ? 'opacity-60' : ''}`}
+                    >
                       <td className="px-4 py-3 font-medium text-[#F5F5F5] whitespace-nowrap">
                         <span>{m.name}</span>
                         {m.is_custom && (
@@ -1465,8 +1504,9 @@ export function AdminInfrastructurePage({
                       <td className="px-4 py-3 whitespace-nowrap">
                         <button
                           type="button"
+                          disabled={isBusy}
                           onClick={() => toggleModelFlag(m, 'is_enabled')}
-                          className={`cursor-pointer ${m.is_enabled ? 'text-[#4ADE80]' : 'text-[#737373]'}`}
+                          className={`cursor-pointer disabled:cursor-wait ${m.is_enabled ? 'text-[#4ADE80]' : 'text-[#737373]'}`}
                         >
                           {m.is_enabled ? 'Sí' : 'No'}
                         </button>
@@ -1474,8 +1514,9 @@ export function AdminInfrastructurePage({
                       <td className="px-4 py-3 whitespace-nowrap">
                         <button
                           type="button"
+                          disabled={isBusy}
                           onClick={() => toggleModelFlag(m, 'is_public')}
-                          className={`cursor-pointer ${m.is_public ? 'text-[#F5F5F5]' : 'text-[#737373]'}`}
+                          className={`cursor-pointer disabled:cursor-wait ${m.is_public ? 'text-[#F5F5F5]' : 'text-[#737373]'}`}
                         >
                           {m.is_public ? 'Sí' : 'No'}
                         </button>
@@ -1484,8 +1525,8 @@ export function AdminInfrastructurePage({
                         <button
                           type="button"
                           onClick={() => toggleModelFlag(m, 'is_default')}
-                          disabled={m.is_default}
-                          className={`cursor-pointer ${
+                          disabled={m.is_default || isBusy}
+                          className={`cursor-pointer disabled:cursor-default ${
                             m.is_default
                               ? 'text-[#E53935] font-medium'
                               : 'text-[#A3A3A3] hover:text-[#F5F5F5]'

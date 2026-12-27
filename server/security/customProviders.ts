@@ -572,9 +572,24 @@ export function mergeDetectedModels(
   });
 }
 
-// Caché ligero en memoria para evitar consultas redundantes por cada mensaje
+// Caché ligero en memoria y cola secuencial para evitar pérdidas al editar varios modelos a la vez
 let cachedStore: { data: CustomProvidersStorePayload; loadedAt: number } | null = null;
 const CACHE_TTL_MS = 5_000;
+let writeQueue: Promise<void> = Promise.resolve();
+
+export async function withCustomProvidersLock<T>(task: () => Promise<T>): Promise<T> {
+  const prev = writeQueue;
+  let release!: () => void;
+  writeQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await task();
+  } finally {
+    release();
+  }
+}
 
 export async function loadCustomProvidersStore(forceRefresh = false): Promise<CustomProvidersStorePayload> {
   if (!forceRefresh && cachedStore && Date.now() - cachedStore.loadedAt < CACHE_TTL_MS) {
@@ -779,19 +794,21 @@ export async function findCustomModelRoute(requestedModelId?: string | null): Pr
 }
 
 export async function clearCustomDefaultModel(updatedBy?: string | null): Promise<void> {
-  const store = await loadCustomProvidersStore(true);
-  let changed = false;
-  for (const p of store.providers) {
-    for (const m of p.detectedModels ?? []) {
-      if (m.is_default) {
-        m.is_default = false;
-        changed = true;
+  return withCustomProvidersLock(async () => {
+    const store = await loadCustomProvidersStore(true);
+    let changed = false;
+    for (const p of store.providers) {
+      for (const m of p.detectedModels ?? []) {
+        if (m.is_default) {
+          m.is_default = false;
+          changed = true;
+        }
       }
     }
-  }
-  if (changed) {
-    await saveCustomProvidersStore(store.providers, updatedBy);
-  }
+    if (changed) {
+      await saveCustomProvidersStore(store.providers, updatedBy);
+    }
+  });
 }
 
 export async function updateCustomModelEntry(
@@ -806,64 +823,66 @@ export async function updateCustomModelEntry(
   }>,
   updatedBy?: string | null,
 ): Promise<AdminCustomModelRow | null> {
-  const store = await loadCustomProvidersStore(true);
-  let foundProvider: CustomProviderRecord | null = null;
-  let foundModel: CustomDetectedModel | null = null;
+  return withCustomProvidersLock(async () => {
+    const store = await loadCustomProvidersStore(true);
+    let foundProvider: CustomProviderRecord | null = null;
+    let foundModel: CustomDetectedModel | null = null;
 
-  for (const p of store.providers) {
-    const match = (p.detectedModels ?? []).find((m) => m.id === modelId);
-    if (match) {
-      foundProvider = p;
-      foundModel = match;
-      break;
-    }
-  }
-
-  if (!foundProvider || !foundModel) return null;
-
-  if (patch.is_default) {
     for (const p of store.providers) {
-      for (const m of p.detectedModels ?? []) {
-        m.is_default = false;
+      const match = (p.detectedModels ?? []).find((m) => m.id === modelId);
+      if (match) {
+        foundProvider = p;
+        foundModel = match;
+        break;
       }
     }
-    foundModel.is_default = true;
-    foundModel.is_enabled = true;
-  } else if (patch.is_default === false) {
-    foundModel.is_default = false;
-  }
 
-  if (typeof patch.is_enabled === 'boolean') foundModel.is_enabled = patch.is_enabled;
-  if (typeof patch.is_public === 'boolean') foundModel.is_public = patch.is_public;
-  if (patch.task_type) foundModel.task_type = patch.task_type;
-  if (patch.provider_model_name) foundModel.provider_model_name = patch.provider_model_name;
-  if (patch.status) {
-    foundModel.status = patch.status === 'roadmap' ? 'beta' : patch.status;
-  }
+    if (!foundProvider || !foundModel) return null;
 
-  foundProvider.updatedAt = new Date().toISOString();
-  await saveCustomProvidersStore(store.providers, updatedBy);
+    if (patch.is_default) {
+      for (const p of store.providers) {
+        for (const m of p.detectedModels ?? []) {
+          m.is_default = false;
+        }
+      }
+      foundModel.is_default = true;
+      foundModel.is_enabled = true;
+    } else if (patch.is_default === false) {
+      foundModel.is_default = false;
+    }
 
-  return {
-    id: foundModel.id,
-    api_id: foundModel.api_id,
-    provider_id: foundProvider.id,
-    provider_name: foundProvider.name,
-    provider_model_name: foundModel.provider_model_name,
-    name: foundModel.name,
-    origin: 'external',
-    is_custom: true,
-    protocol: foundProvider.protocol,
-    category: foundModel.category,
-    description: foundModel.description,
-    task_type: foundModel.task_type,
-    capabilities: foundModel.capabilities,
-    context_window: foundModel.context_window,
-    supports_images: foundModel.supports_images,
-    supports_files: foundModel.supports_files,
-    is_enabled: foundModel.is_enabled,
-    is_public: foundModel.is_public,
-    is_default: foundModel.is_default,
-    status: foundModel.status,
-  };
+    if (typeof patch.is_enabled === 'boolean') foundModel.is_enabled = patch.is_enabled;
+    if (typeof patch.is_public === 'boolean') foundModel.is_public = patch.is_public;
+    if (patch.task_type) foundModel.task_type = patch.task_type;
+    if (patch.provider_model_name) foundModel.provider_model_name = patch.provider_model_name;
+    if (patch.status) {
+      foundModel.status = patch.status === 'roadmap' ? 'beta' : patch.status;
+    }
+
+    foundProvider.updatedAt = new Date().toISOString();
+    await saveCustomProvidersStore(store.providers, updatedBy);
+
+    return {
+      id: foundModel.id,
+      api_id: foundModel.api_id,
+      provider_id: foundProvider.id,
+      provider_name: foundProvider.name,
+      provider_model_name: foundModel.provider_model_name,
+      name: foundModel.name,
+      origin: 'external',
+      is_custom: true,
+      protocol: foundProvider.protocol,
+      category: foundModel.category,
+      description: foundModel.description,
+      task_type: foundModel.task_type,
+      capabilities: foundModel.capabilities,
+      context_window: foundModel.context_window,
+      supports_images: foundModel.supports_images,
+      supports_files: foundModel.supports_files,
+      is_enabled: foundModel.is_enabled,
+      is_public: foundModel.is_public,
+      is_default: foundModel.is_default,
+      status: foundModel.status,
+    };
+  });
 }
